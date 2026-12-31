@@ -218,8 +218,8 @@ be an expression (`{% extends layout %}`), comments may precede the
 `extends` tag, `{% endblock title %}` names are checked, a duplicate
 block name in one template is an error, and
 `{% block content required %}` errors when a child does not override
-it. Includes accept a list of fallback names, `ignore missing`, a
-dynamic name, and `without context`; an included template's blocks
+it. Includes accept a list of fallback names, an option to skip
+absent templates, a dynamic name, and `without context`; an included template's blocks
 are its own — the including page's overrides do not leak into it.
 
 ### Comments, set, raw, filter blocks
@@ -320,7 +320,8 @@ pushed/popped in place instead of cloned per iteration.
 
 ```bash
 blood check
-blood test    # 68 tests
+blood test    # 71 tests, including deterministic parser fuzz
+              # and source/output budget caps (fuzz_tests.blood)
 cd examples && blood run     # example app
 ```
 
