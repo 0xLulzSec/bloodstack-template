@@ -12,7 +12,7 @@ expressions; rendering walks the tree without re-scanning source.
 ## Install
 
 ```bash
-blood pkg add bloodstack_template
+blood pkg add github:0xLulzSec/bloodstack-template@v0.1.0 --name bloodstack_template
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
