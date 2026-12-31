@@ -5,6 +5,65 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Audit 2026-12-31: `|escape`/`|attr`/`|srcdoc` no longer bypass
+  contextual encoding (URL attributes still get `safe_url`,
+  unquoted attributes still get `attr_encode`, srcdoc is
+  double-encoded inert text); HTML tokenizer desyncs fixed for
+  `<!>`/`<!->` bogus comments, foreign `<svg><style>`/`<script>`
+  content (not rawtext, breakout tags still break out, style/script
+  context kept), and `{% block %}` bodies now merge their end state
+  into the following context instead of dropping it; `css_escape`
+  writes a leading digit as its hex codepoint (`\30 `, not decimal
+  `\48 `); integer/float equality, ordering, arithmetic, and `sum`
+  are exact for i64 values above 2^53 instead of rounding through
+  f64; `format_date` and tag scanning no longer slice inside a
+  UTF-8 character; `truncate`/`first`/`last` over `Safe` markup
+  downgrade to plain text.
+
+### Breaking
+
+- Tier-A context lint is now fail-closed by default (wave6 z03
+  commit 1): dynamic output in tag-name, attribute-name, or
+  event-handler positions — including partial names, macro/capture
+  output in those positions, meta `http-equiv`/`charset` and SMIL
+  `attributeName` values, and ambiguous branch-merge positions —
+  is an `UnsafeContext` error at `add_checked`/`render` in the
+  default lenient engine and one-off `render()`, not only in
+  strict mode. Migration: literal allowlist branches for tag
+  names, conditional literal attributes, `data-*` attributes bound
+  from a static script for handlers. `LintMode.Off` is the only
+  escape hatch (compat writer still neutralizes: JSON literals in
+  handlers, `x-blocked` names); tier-B composition rules and the
+  compat writer for URL/unquoted/meta-refresh/xmlns positions are
+  unchanged in the default engine.
+- `Safe` slicing filters downgrade to plain text (wave6 z03
+  commit 2): `first`/`last`/`list` over safe markup yield `Text`
+  characters (consistent with looping over a safe string, so
+  `x | escape | list | join("")` now double-escapes), and
+  `truncate`/`capitalize` over safe markup return the truncated/
+  capitalized visible text (tags stripped, entities decoded) as
+  `Text` instead of possibly split markup labelled `Safe`.
+  `upper`/`lower`/`title`/`join`/`replace`/`~` behaviour is
+  unchanged; `|json|upper` corrupting `\u003c` remains a known
+  residual.
+
+### Added
+
+- `LintMode` × strict matrix pinned by named tests (wave6 z03
+  commit 3): one `lint_matrix_*` test per cell (`Auto`/`On`/`Off`
+  × lenient/strict), each probing tier A, tier B, and an
+  undefined variable, plus setter non-cross-coupling and preset
+  mapping (`Engine.new()` = `Auto` + lenient,
+  `Engine.new_strict()` = `Auto` + strict,
+  `EngineOptions.strict()`/`sandbox()` = `On` + strict). The
+  matrix table is documented under "Strict mode" in the README.
+  No behaviour change: explicit `LintMode.Off` remains the only
+  escape hatch, strict never overrides it (`Off` + strict
+  renders tier-A/tier-B positions through the compat writer),
+  and `Off` disables only the lint, never strict-undefined.
+
 ### Performance
 
 - Cached rendering no longer deep-clones the host context, the
@@ -26,6 +85,46 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
+- Differential r3 hardening of the remaining HTML contexts.
+  `<meta>` content is a URL/policy position when the tag is a
+  refresh/CSP/content-type/x-ua-compatible/default-style/
+  set-cookie meta (either attribute order, through branches and
+  loops; entity/space disguises of `refresh` classify as
+  refresh), `name="referrer"` content is a policy position, and
+  dynamic `http-equiv`/`charset` names are rejected in strict
+  mode; the compat writer neutralizes a dangerous refresh
+  target to `#` in both attribute orders. `xmlns`, `xmlns:*`,
+  `xml:base`, and `xlink:role`/`arcrole` are URL positions.
+  HTML integration points now match the parser exactly: SVG
+  `foreignObject`/`desc`/`title`, MathML text integration
+  points inside `math`, and `annotation-xml` only with a literal
+  `encoding="text/html"`/`application/xhtml+xml` (a padded or
+  dynamic encoding, `desc` in math, and `mtext` in svg stay
+  foreign). SMIL `attributeName` is a name position. CSS
+  sub-contexts are tracked from the literal tail: inside
+  `url()`/`@import` only `|cssurl` (or a component form) may
+  output, and `expression()`/`behavior`/`-moz-binding`
+  declarations take no dynamic value. The compat writer now
+  floors every position, not just unquoted/URL attributes:
+  event-handler and script positions receive the value as a
+  JSON literal, style positions a validated CSS value or a
+  whole-value CSS escape, unquoted `srcdoc` is
+  attribute-encoded so nested-document spaces cannot inject
+  attributes onto the iframe, tag/attribute/meta/SMIL name
+  positions receive a valid non-dangerous name or an inert
+  replacement, and a final `|attr`/`|escape` no longer bypasses
+  URL/srcdoc/event validation (its entities decode back into
+  the dangerous form). Conditional-comment output stays comment
+  output. Breaking: plain values in compat event-handler/script
+  positions are now JSON literals (a string `"5"` renders as
+  `"5"`, not code; use `|json|raw` in script or data-*
+  attributes for handlers), dynamic meta refresh/policy
+  content, `xmlns`/`xml:base`, SMIL `attributeName`, and CSS
+  `url()` values need the filters above in strict mode, and
+  macro markup is newly allowed at true integration points
+  (`annotation-xml encoding="text/html"`, SVG `title`) and
+  newly rejected at false ones (`desc` in math, `mtext` in
+  svg).
 - Differential-review hardening of the context lint: the HTML
   scanner no longer crashes on punctuation in an attribute value
   prefix (`~`, backslash, backtick) and treats form feed as HTML

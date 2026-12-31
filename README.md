@@ -22,11 +22,11 @@ allocations per cached render, down from 1,308.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-template@v0.4.0 --name bloodstack_template
-```
+No release tag exists yet for this package (local development version 0.4.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
-Or vendor the package and add it as a path dependency in `package.blood`.
+```blood
+Dep { name: "bloodstack_template", source: .Path { path: "../bloodstack-template" }, caps: [] }
+```
 
 ## Quick start
 
@@ -89,18 +89,48 @@ applied directly to the undefined path
 (`{{ nickname | default("none") }}`). An unknown filter is an
 error in both modes.
 
-Strict mode also enforces the HTML context lint described under
-"Output and autoescaping": output in a tag-name, attribute-name, or
-event-handler position, `|raw`/macro/captured markup in an
-attribute, a plain value in an unquoted or URL attribute, and
-non-JSON output in `<script>` (and the `<style>`/comment/RCDATA/
-srcdoc equivalents) are `UnsafeContext` errors. All engine switches
-can be set declaratively with `EngineOptions`
+The HTML context lint described under "Output and autoescaping" has
+two tiers. Tier A — output in a tag-name, attribute-name, or
+event-handler position (including meta/SMIL name-choosing values
+and ambiguous merged positions), where no encoding can be safe —
+is rejected with `UnsafeContext` in **every** engine except an
+explicit `LintMode.Off`, including the default lenient one, at
+`add_checked`/`render` time. Tier B
+composition rules (`|raw`/macro/captured markup in an attribute, a
+plain value in an unquoted or URL attribute, non-JSON output in
+`<script>` and the `<style>`/comment/RCDATA/srcdoc equivalents)
+are enforced in strict mode; in the default engine the compat
+writer keeps those positions safe instead. All engine switches can
+be set declaratively with `EngineOptions`
 (`Engine.new_with(options)`, presets `EngineOptions.strict()` and
 `EngineOptions.sandbox()`, builders `with_strict`,
 `with_allow_raw`, `with_context_lint`, `with_template_allowlist`);
-the lint policy is `LintMode.Auto` (enforced exactly in strict
-mode, the default), `LintMode.On`, or `LintMode.Off`.
+the lint policy is `LintMode.Auto` (tier B exactly in strict mode,
+the default), `LintMode.On` (both tiers always), or `LintMode.Off`
+— the only escape hatch, explicit in host code and unsafe for
+untrusted templates. The two switches are independent — the full
+`LintMode` × strict matrix (wave6 z03 commit 3, one named
+`lint_matrix_*` test per cell) is:
+
+| `LintMode` | strict | Tier A | Tier B | Undefined variable |
+|---|---|---|---|---|
+| `Auto` (default) | off | rejected | compat writer | renders empty |
+| `Auto` | on | rejected | rejected | error |
+| `On` | off | rejected | rejected | renders empty |
+| `On` | on | rejected | rejected | error |
+| `Off` | off | compat writer | compat writer | renders empty |
+| `Off` | on | compat writer | compat writer | error |
+
+`Engine.new()` is `Auto` + lenient and `Engine.new_strict()` is
+`Auto` + strict; the `EngineOptions.strict()` and
+`EngineOptions.sandbox()` presets are `On` + strict, so
+`EngineOptions.strict().with_strict(false)` lands in `On` +
+lenient (tier B still rejected), not `Auto`. Explicit `Off` is
+never overridden by strict — `Off` + strict still renders
+tier-A/tier-B positions through the compat writer — and `Off`
+disables only the lint, never strict-undefined. The setters
+(`set_strict`, `set_context_lint`) move one switch at a time and
+do not cross-couple.
 
 ## Syntax
 
@@ -124,9 +154,9 @@ numeric entities) in unquoted attributes, and scheme-validated
 first in URL attributes (`href`, `src`, `action`, …), so a plain
 `javascript:` or `//host` value becomes `#` even without `| url`.
 
-The strict context lint (on in strict mode, see "Strict mode")
-additionally rejects positions no escaping can make safe, and
-compositions whose safety belongs to another context:
+The context lint rejects positions no escaping can make safe in
+every mode (tier A), and in strict mode also compositions whose
+safety belongs to another context (tier B):
 
 ```jinja
 <a href="{{ link | url }}">{{ label }}</a>   {# safe: whole-URL check #}
@@ -168,7 +198,16 @@ compositions whose safety belongs to another context:
   (plain text input is an error).
 - Safe markup (`safe(...)`, a macro result, a `{% set %}` capture)
   is a distinct type, and escaping it is a no-op: `| escape` is
-  idempotent, so safe values are never escaped twice. When a
+  idempotent, so safe values are never escaped twice. `Safe` only
+  survives structure-whole transforms (entity-verbatim
+  `upper`/`lower`/`title`, `join`/`replace`/`~` that escape the
+  plain side); every slicing operation — `first`/`last`/`list`,
+  `truncate`, `capitalize`, `reverse`, looping over the string —
+  downgrades to plain text (for `truncate`/`capitalize`, the
+  visible text with tags stripped and entities decoded), never a
+  `Safe` fragment of a split entity or tag. Known residual:
+  `| json | upper` corrupts `\u003c` into `\U003C`, because `json`
+  is plain text without provenance. When a
   filter or `~`/`+` mixes plain text into safe markup — a `join`
   item or separator, a `replace` argument, a concatenated value —
   the plain part is escaped first unless it is itself safe, and
@@ -466,12 +505,14 @@ string for unsafe HTML output positions without rendering it.
 
 ## Known limits
 
-- The context lint is enforced in strict mode (or with
-  `LintMode.On`); the default lenient engine still renders dynamic
-  tag/attribute names and event-handler interpolation, escaped as
-  text. Turn the lint on for templates you do not fully trust, and
-  see the lint approximation note under "Output and autoescaping"
-  (branch sequencing, fragment bodies, foreign content).
+- Tier-A lint (dynamic tag/attribute names, event-handler
+  interpolation, meta/SMIL name-choosing values, ambiguous merged
+  positions) is enforced in the default engine too; only explicit
+  `LintMode.Off` renders those, through the compat writer, and it
+  is unsafe for untrusted templates. Tier-B composition rules
+  remain strict-mode (or `LintMode.On`); see the lint approximation
+  note under "Output and autoescaping" (branch sequencing,
+  fragment bodies, foreign content).
 - The default engine is lenient: an unset variable renders as empty
   text. `Engine.new_strict()` / `render_strict` makes undefined
   variables, attributes, indexes, and omitted macro arguments
@@ -534,7 +575,7 @@ templates, context sizes, feature mixes, or machines.
 
 ```bash
 blood check
-blood test    # 116 tests, including deterministic parser fuzz
+blood test    # 150 tests, including deterministic parser fuzz
               # and XSS negative tests (cycle/filter taint, json
               # in attributes, urlencode/url schemes, sandbox)
               # and source/output budget caps (fuzz_tests.blood)

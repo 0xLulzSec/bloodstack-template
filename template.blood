@@ -98,11 +98,16 @@ pub fn valid_template_name(name: str) -> bool {
 
 // ---------- compiled representation ----------
 
-// Context lint policy: Auto enforces the HTML context lint exactly
-// when strict mode is on (the default pairing), On enforces it in
-// either mode, Off disables it (compat escape hatch; the runtime
-// context-aware escaping for unquoted attributes and URL attributes
-// still applies).
+// Context lint policy, two tiers. Tier A -- tag-name, attribute-name,
+// event-handler, meta/SMIL name-choosing, and ambiguous merged
+// positions, where no output encoding can be safe -- is enforced in
+// every mode except explicit Off, including the default lenient
+// engine. Tier B (composition rules: |url/|attr, |raw/macro in an
+// attribute, non-JSON in <script>, ...) is enforced by Auto exactly
+// when strict mode is on, and by On in either mode; the compat
+// writer keeps tier-B positions safe in the default engine. Off
+// disables both tiers (explicit escape hatch, unsafe for untrusted
+// templates; runtime context-aware escaping still applies).
 pub enum LintMode {
     Auto
     On
@@ -317,6 +322,45 @@ fn lint_enabled(e: Engine) -> bool {
     }
 }
 
+// Is this recorded lint violation a tier-A (name/event/ambiguous)
+// position? Classified by the position the lint walk recorded, so
+// producer (include/block/call) violations in those positions count
+// too. Tier A is fail-closed by default: enforced unless the host
+// explicitly chose LintMode.Off.
+fn lint_error_tier_a(err: str) -> bool {
+    err.starts_with("UnsafeContext[tag name position]") ||
+        err.starts_with("UnsafeContext[attribute name position") ||
+        err.starts_with("UnsafeContext[event-handler attribute") ||
+        err.starts_with("UnsafeContext[ambiguous html position") ||
+        err.starts_with("UnsafeContext[incomplete cdata opener]") ||
+        err.starts_with("UnsafeContext[meta http-equiv attribute]") ||
+        err.starts_with("UnsafeContext[meta charset attribute]") ||
+        err.starts_with("UnsafeContext[unquoted meta http-equiv attribute]") ||
+        err.starts_with("UnsafeContext[unquoted meta charset attribute]") ||
+        err.starts_with("UnsafeContext[smil attributeName]") ||
+        err.starts_with("UnsafeContext[unquoted smil attributeName]")
+}
+
+fn lint_enforced(e: Engine, err: str) -> bool {
+    if err.is_empty() { return false }
+    if lint_enabled(e) { return true }
+    match e.context_lint {
+        LintMode.Off => false,
+        _ => lint_error_tier_a(err),
+    }
+}
+
+// The compiled template records one lint error; a tier-A violation
+// anywhere wins over an earlier tier-B one, so the default engine
+// cannot miss a name/event position behind a composition warning.
+fn prefer_lint_error(current: str, candidate: str) -> str {
+    if current.is_empty() { return candidate.clone() }
+    if !lint_error_tier_a(current) && lint_error_tier_a(candidate) {
+        return candidate.clone()
+    }
+    current.clone()
+}
+
 // Sandbox profile for untrusted templates: set_allow_raw(false)
 // makes the |raw / |safe filter a render error (host-supplied
 // safe() values stay trusted), and set_template_allowlist limits
@@ -363,7 +407,7 @@ pub fn Engine.add_checked(mut e: Engine, name: str, source: str) -> Result<u64, 
     }
     let lint_error = compiled.lint_error.clone()
     e.compiled.insert(name.clone(), compiled)
-    if lint_enabled(e) && !lint_error.is_empty() {
+    if lint_enforced(e, lint_error) {
         return .Err(lint_error)
     }
     .Ok(1)
@@ -1100,14 +1144,54 @@ fn to_number(v: Value) -> Option<f64> {
 
 fn value_eq(a: Value, b: Value) -> bool { value_eq_depth(a, b, 0) }
 
+// Exact numeric ordering: -1, 0, or 1, or .None when either side is
+// NaN. An i64 is never routed through f64 (which would make
+// 9007199254740993 == 9007199254740992.0): int/int compares as i64,
+// and int/float compares the float against the i64 bounds first,
+// then its integral part.
+fn numeric_cmp(a: Value, b: Value) -> Option<i64> {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => .Some(if x < y { -1 } else if x > y { 1 } else { 0 }),
+            .Float(y) => int_float_cmp(x, y),
+            _ => .None,
+        },
+        .Float(x) => match b {
+            .Int(y) => match int_float_cmp(y, x) {
+                .Some(c) => .Some(0 - c),
+                .None => .None,
+            },
+            .Float(y) => {
+                if x != x || y != y { .None }
+                else { .Some(if x < y { -1 } else if x > y { 1 } else { 0 }) }
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn int_float_cmp(x: i64, y: f64) -> Option<i64> {
+    if y != y { return .None }
+    // 2^63 is exactly representable; every i64 is below it.
+    if y >= 9223372036854775808.0 { return .Some(-1) }
+    if y < -9223372036854775808.0 { return .Some(1) }
+    let yi = y.to_i64()
+    if x < yi { return .Some(-1) }
+    if x > yi { return .Some(1) }
+    // Same integral part: a fractional remainder decides. yi.to_f64()
+    // may round for |yi| > 2^53, but then y is integral already
+    // (float spacing there is >= 1), so the remainder is 0.
+    let frac = y - yi.to_f64()
+    if frac > 0.0 { .Some(-1) } else if frac < 0.0 { .Some(1) } else { .Some(0) }
+}
+
 fn value_eq_depth(a: Value, b: Value, depth: u64) -> bool {
     if depth > 128 { return false }
-    let na = to_number(a)
-    let nb = to_number(b)
     let a_numeric = match a { .Int(_) => true, .Float(_) => true, _ => false }
     let b_numeric = match b { .Int(_) => true, .Float(_) => true, _ => false }
     if a_numeric && b_numeric {
-        return (na ?? 0.0) == (nb ?? 0.0)
+        return match numeric_cmp(a, b) { .Some(c) => c == 0, .None => false }
     }
     match a {
         .Null => match b { .Null => true, _ => false },
@@ -1153,17 +1237,14 @@ fn compare(op: str, a: Value, b: Value) -> bool {
         }
         return if op == "in" { found } else { !found }
     }
-    let na = to_number(a)
-    let nb = to_number(b)
     let a_numeric = match a { .Int(_) => true, .Float(_) => true, _ => false }
     let b_numeric = match b { .Int(_) => true, .Float(_) => true, _ => false }
     if a_numeric && b_numeric {
-        let x = na ?? 0.0
-        let y = nb ?? 0.0
-        if op == ">" { return x > y }
-        if op == "<" { return x < y }
-        if op == ">=" { return x >= y }
-        if op == "<=" { return x <= y }
+        let c = match numeric_cmp(a, b) { .Some(v) => v, .None => return false }
+        if op == ">" { return c > 0 }
+        if op == "<" { return c < 0 }
+        if op == ">=" { return c >= 0 }
+        if op == "<=" { return c <= 0 }
         return false
     }
     let x = display(a)
@@ -1275,6 +1356,19 @@ fn attr_encode(s: str) -> str {
 // Escape a value as a CSS identifier/string fragment: anything
 // outside [a-zA-Z0-9_-] becomes a CSS hex escape. Plain text; it
 // is still escaped on output, and belongs inside <style> only.
+fn css_hex_escape(cp: u64) -> str {
+    let digits = "0123456789abcdef"
+    let hex = "".clone()
+    let n = cp
+    if n == 0 { hex = "0".clone() }
+    loop {
+        if n == 0 { break }
+        hex = "${digits[n % 16..n % 16 + 1]}${hex}"
+        n = n / 16
+    }
+    "\\${hex} "
+}
+
 fn css_escape(s: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(s.len() + 16)
     let i: u64 = 0
@@ -1287,25 +1381,162 @@ fn css_escape(s: str) -> str {
         if safe_char && i > 0 {
             push_cp(mut buf, cp)
         } else if safe_char && cp >= 48 && cp <= 57 {
-            buf.push_str("\\${cp} ")
+            // A leading digit is escaped as its hex codepoint
+            // ('0' is \30 , not the decimal \48 which CSS would
+            // read back as 'H').
+            buf.push_str(css_hex_escape(cp))
         } else if safe_char {
             push_cp(mut buf, cp)
         } else {
-            // CSS escape of the codepoint in hex, space-terminated.
-            let digits = "0123456789abcdef"
-            let hex = "".clone()
-            let n = cp
-            if n == 0 { hex = "0".clone() }
-            loop {
-                if n == 0 { break }
-                hex = "${digits[n % 16..n % 16 + 1]}${hex}"
-                n = n / 16
-            }
-            buf.push_str("\\${hex} ")
+            buf.push_str(css_hex_escape(cp))
         }
         i = i + decoded.1
     }
     buf.to_str() ?? "".clone()
+}
+
+
+// Does this value start with a scheme or authority form that must
+// never navigate? Browsers strip tabs/newlines inside a scheme.
+fn dangerous_url_start(raw: str) -> bool {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    loop {
+        if i >= raw.len() { break }
+        let b = raw.byte(i)
+        if b != 9 && b != 10 && b != 13 {
+            buf.push_byte(lower_byte(b))
+        }
+        i = i + 1
+    }
+    let t = (buf.to_str() ?? "".clone()).trim()
+    t.starts_with("javascript:") || t.starts_with("data:") ||
+        t.starts_with("vbscript:") || t.starts_with("//") ||
+        t.starts_with("/\\") || t.starts_with("\\")
+}
+
+// Writer-side guard for a meta content value in every mode: a
+// whole dangerous scheme, or the URL part of a refresh pattern
+// ("0;url=..."), becomes "#". Ordinary description/CSP/referrer
+// text passes through unchanged (the caller still escapes it for
+// the attribute), so this only fires on navigation-shaped data.
+fn meta_content_value(raw: str) -> str {
+    if dangerous_url_start(raw) { return "#".clone() }
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2 {
+        let first = trimmed.byte(0)
+        let last_b = trimmed.byte(trimmed.len() - 1)
+        if (first == 34 || first == 39) && last_b == first &&
+            dangerous_url_start(trimmed[1..trimmed.len() - 1]) {
+            return "#".clone()
+        }
+    }
+    let i: u64 = 0
+    loop {
+        if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+    }
+    let delay_start = i
+    loop {
+        if i < raw.len() {
+            let b = raw.byte(i)
+            if (b >= 48 && b <= 57) || b == 46 { i = i + 1 } else { break }
+        } else { break }
+    }
+    let had_delay = i > delay_start
+    loop {
+        if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+    }
+    if i < raw.len() && raw.byte(i) == 59 {
+        i = i + 1
+    } else if had_delay {
+        return raw.clone()
+    }
+    loop {
+        if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+    }
+    // Optional url= before the target.
+    if i + 2 < raw.len() &&
+        lower_byte(raw.byte(i)) == 117 &&
+        lower_byte(raw.byte(i + 1)) == 114 &&
+        lower_byte(raw.byte(i + 2)) == 108 {
+        let j = i + 3
+        loop {
+            if j < raw.len() && is_ws(raw.byte(j)) { j = j + 1 } else { break }
+        }
+        if j < raw.len() && raw.byte(j) == 61 {
+            i = j + 1
+            loop {
+                if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+            }
+        } else if had_delay {
+            // "0;urljavascript:..." is not a refresh target form
+            // browsers follow; leave the text alone.
+            return raw.clone()
+        }
+    } else if !had_delay {
+        return raw.clone()
+    }
+    let quote = "".clone()
+    if i < raw.len() && (raw.byte(i) == 34 || raw.byte(i) == 39) {
+        quote = byte_str(raw.byte(i))
+        i = i + 1
+    }
+    let target = raw[i..raw.len()].trim()
+    let bare = if !quote.is_empty() && target.ends_with(quote) {
+        target[0..target.len() - 1].clone()
+    } else {
+        target.clone()
+    }
+    if dangerous_url_start(bare) {
+        return "${raw[0..i]}#${quote}"
+    }
+    raw.clone()
+}
+
+// Conservative plain-CSS-value check for the compat writer: a
+// value with no declaration/selector structure, no escapes, and
+// no script-loading keyword may pass through (colors, lengths,
+// font stacks, rgb()/calc()/var()); anything else is CSS-escaped
+// whole, which cannot inject a rule or a url().
+fn css_value_safe(raw: str) -> bool {
+    let lower = case_map(raw, false)
+    let bad = Vec.new<str>()
+    bad.push(";".clone())
+    bad.push("{".clone())
+    bad.push("}".clone())
+    bad.push("<".clone())
+    bad.push(">".clone())
+    bad.push("\\".clone())
+    bad.push("`".clone())
+    bad.push("[".clone())
+    bad.push("]".clone())
+    bad.push("=".clone())
+    bad.push("~".clone())
+    bad.push("^".clone())
+    bad.push("$".clone())
+    bad.push("|".clone())
+    bad.push("/*".clone())
+    bad.push("expression(".clone())
+    bad.push("url(".clone())
+    bad.push("@import".clone())
+    bad.push("javascript:".clone())
+    bad.push("vbscript:".clone())
+    bad.push("data:".clone())
+    bad.push("behavior".clone())
+    bad.push("-moz-binding".clone())
+    bad.push("binding:".clone())
+    for needle in bad {
+        if lower.contains(needle) { return false }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= raw.len() { break }
+        let b = raw.byte(i)
+        if b < 32 && b != 9 && b != 10 && b != 13 { return false }
+        if b == 127 { return false }
+        i = i + 1
+    }
+    true
 }
 
 // ASCII base letter for a Latin-1 accented codepoint, 0 when none.
@@ -1651,11 +1882,93 @@ fn filter_arg(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut en
     eval_expr(e, ctx, mut stack, mut env, args[index])
 }
 
-// Apply one filter. Returns (value, raw); a safe input stays safe
-// through text transforms, matching Jinja Markup behaviour, and any
-// new text a filter mixes into safe markup (a join separator or
+// Apply one filter. Returns (value, raw).
+//
+// Safe invariant: Safe is born only from escape/macro/capture/safe()
+// and survives only structure-whole transforms (entity-verbatim case
+// maps, join/replace/concatenation that escape the unsafe side).
+// Every structure-slicing operation on Safe -- first/last/list,
+// truncate, capitalize, reverse, per-character join/loop -- yields
+// plain Text, never a Safe fragment of a split entity or tag.
+// Known residual: |json|upper corrupts \u003c into \U003C (json is
+// plain Text without provenance); closing that needs origin marking.
+// Any new text a filter mixes into safe markup (a join separator or
 // item, a replace argument) is escaped first unless it is itself
 // safe. Escaping safe markup is a no-op, so escape is idempotent.
+// The text a reader sees in safe markup: tags stripped, entities
+// decoded once. Slicing filters operate on this and return Text, so
+// a cut can never split an entity or leave half a tag labelled Safe.
+fn visible_text(s: str) -> str {
+    unescape_entities(strip_tags(s))
+}
+
+fn unescape_entities(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let elen = entity_len(s, i)
+        if elen > 0 {
+            let body = s[i + 1..i + elen - 1]
+            let cp = entity_codepoint(body)
+            if cp > 0 {
+                push_cp(mut buf, cp)
+                i = i + elen
+                continue
+            }
+        }
+        let decoded = decode_cp(s, i)
+        buf.push_str(s[i..i + decoded.1])
+        i = i + decoded.1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+// Codepoint for an entity body ("lt", "#39", "#x27"), or 0 when the
+// entity is unknown/invalid (left literal by the caller).
+fn entity_codepoint(body: str) -> u64 {
+    if body == "lt" { return 60 }
+    if body == "gt" { return 62 }
+    if body == "amp" { return 38 }
+    if body == "quot" { return 34 }
+    if body == "apos" { return 39 }
+    if body == "nbsp" { return 160 }
+    if body.starts_with("#x") || body.starts_with("#X") {
+        let digits = body[2..body.len()]
+        if digits.is_empty() { return 0 }
+        let value: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= digits.len() { break }
+            let b = digits.byte(j)
+            let d = if b >= 48 && b <= 57 { b.to_u64() - 48 }
+                else if b >= 97 && b <= 102 { b.to_u64() - 87 }
+                else if b >= 65 && b <= 70 { b.to_u64() - 55 }
+                else { return 0 }
+            value = value * 16 + d
+            if value > 1114111 { return 0 }
+            j = j + 1
+        }
+        return value
+    }
+    if body.starts_with("#") {
+        let digits = body[1..body.len()]
+        if digits.is_empty() { return 0 }
+        let value: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= digits.len() { break }
+            let b = digits.byte(j)
+            if b < 48 || b > 57 { return 0 }
+            value = value * 10 + (b.to_u64() - 48)
+            if value > 1114111 { return 0 }
+            j = j + 1
+        }
+        return value
+    }
+    0
+}
+
 fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
     let was_safe = is_safe(v)
     match filter {
@@ -1685,6 +1998,16 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
         .Upper => .Ok((text_or_safe(if was_safe { case_map_markup(display(v), true) } else { case_map(display(v), true) }, was_safe), was_safe)),
         .Lower => .Ok((text_or_safe(if was_safe { case_map_markup(display(v), false) } else { case_map(display(v), false) }, was_safe), was_safe)),
         .Capitalize => {
+            // Slicing head/tail off safe markup can split an entity;
+            // capitalize the visible text and downgrade to Text.
+            if was_safe {
+                let vis = visible_text(display(v))
+                if vis.is_empty() { return .Ok((.Text("".clone()), false)) }
+                let vend = first_char_end(vis)
+                let vhead = case_map(vis[0..vend].clone(), true)
+                let vtail = case_map(vis[vend..vis.len()].clone(), false)
+                return .Ok((.Text("${vhead}${vtail}"), false))
+            }
             let s = display(v)
             if s.is_empty() { return .Ok((v.clone(), was_safe)) }
             let end = first_char_end(s)
@@ -1753,7 +2076,7 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
                 .List(xs) => { for x in xs { parts.push(escape_value(x)) } },
                 .Map(m) => { for k in sorted_keys(m) { parts.push(escape_html(k)) } },
                 .Text(t) => { for x in char_values(t) { parts.push(escape_value(x)) } },
-                .Safe(t) => { for x in char_values_safe(t, true) { parts.push(escape_value(x)) } },
+                .Safe(t) => { for x in char_values(t) { parts.push(escape_value(x)) } },
                 _ => return .Err("join needs a list, map, or string".clone()),
             }
             .Ok((.Safe(std.text.join(parts, sep)), true))
@@ -1792,12 +2115,23 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
             let end_r = filter_arg(e, ctx, mut stack, mut env, args, 1, .Text("...".clone()))
             if end_r is .Err(msg) { return .Err(msg.clone()) }
             let end_value = match end_r { .Ok(x) => x, .Err(_) => Value.Null }
+            if was_safe {
+                // Cutting safe markup can split an entity/tag; the
+                // result is the truncated visible text, plain Text,
+                // with a plain ending.
+                let end_plain = match end_value {
+                    .Text(t) => t.clone(),
+                    .Safe(t) => t.clone(),
+                    _ => return .Err("truncate ending must be a string".clone()),
+                }
+                return .Ok((.Text(truncate_str(visible_text(display(v)), n, end_plain)), false))
+            }
             let end = match end_value {
-                .Text(t) => if was_safe { escape_html(t) } else { t.clone() },
+                .Text(t) => t.clone(),
                 .Safe(t) => t.clone(),
                 _ => return .Err("truncate ending must be a string".clone()),
             }
-            .Ok((text_or_safe(truncate_str(display(v), n, end), was_safe), was_safe))
+            .Ok((.Text(truncate_str(display(v), n, end)), false))
         },
         .UrlEncode => .Ok((.Text(url_encode(display(v))), false)),
                 // JSON is plain text, not safe markup: its structural quotes
@@ -1884,7 +2218,7 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
                 .Ok((item, item_safe))
             },
             .Text(s) => .Ok((first_char_value(s, false), false)),
-            .Safe(s) => .Ok((first_char_value(s, true), true)),
+            .Safe(s) => .Ok((first_char_value(s, false), false)),
             _ => .Ok((Value.Null, false)),
         },
         .Last => match v {
@@ -1894,7 +2228,7 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
                 .Ok((item, item_safe))
             },
             .Text(s) => .Ok((last_char_value(s, false), false)),
-            .Safe(s) => .Ok((last_char_value(s, true), true)),
+            .Safe(s) => .Ok((last_char_value(s, false), false)),
             _ => .Ok((Value.Null, false)),
         },
         .Reverse => match v {
@@ -1922,7 +2256,7 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
         .ListConv => match v {
             .List(_) => .Ok((v.clone(), false)),
             .Text(s) => .Ok((.List(char_values(s)), false)),
-            .Safe(s) => .Ok((.List(char_values_safe(s, true)), false)),
+            .Safe(s) => .Ok((.List(char_values(s)), false)),
             .Map(m) => {
                 let keys = Vec.new<Value>()
                 for k in sorted_keys(m) { keys.push(.Text(k.clone())) }
@@ -1949,12 +2283,16 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
         .Sum => match v {
             .List(xs) => {
                 let total: f64 = 0.0
+                let total_int: i64 = 0
                 let all_int = true
                 for x in xs {
                     total = total + (to_number(x) ?? 0.0)
-                    if x is .Float(_) { all_int = false }
+                    match x {
+                        .Int(n) => { total_int = total_int + n },
+                        _ => { all_int = false },
+                    }
                 }
-                if all_int { .Ok((.Int(total.to_i64()), false)) } else { .Ok((.Float(total), false)) }
+                if all_int { .Ok((.Int(total_int), false)) } else { .Ok((.Float(total), false)) }
             },
             _ => .Ok((.Int(0), false)),
         },
@@ -2094,11 +2432,19 @@ fn format_date(secs: i64, pat: str) -> str {
             else if code == 97 { out.push(day_short[wd.to_u64()]) }
             else if code == 65 { out.push(day_long[wd.to_u64()]) }
             else if code == 106 { out.push("${doy_of_year(yr, mo, d)}") }
-            else { out.push(pat[i..i + 2]) }
+            else {
+                // Unknown code: copy "%" plus the whole next
+                // character, never a byte slice inside it.
+                let decoded = decode_cp(pat, i + 1)
+                out.push(pat[i..i + 1 + decoded.1])
+                i = i + 1 + decoded.1
+                continue
+            }
             i = i + 2
         } else {
-            out.push(pat[i..i + 1])
-            i = i + 1
+            let decoded = decode_cp(pat, i)
+            out.push(pat[i..i + decoded.1])
+            i = i + decoded.1
         }
     }
     out
@@ -3175,16 +3521,20 @@ fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env:
     let xv = x ?? 0.0
     let yv = y ?? 0.0
     let both_int = match a { .Int(_) => true, _ => false } && match b { .Int(_) => true, _ => false }
+    // Integer operands keep their exact i64 values; routing them
+    // through f64 would lose every bit below 2^53.
+    let xi = match a { .Int(n) => n, _ => 0 }
+    let yi = match b { .Int(n) => n, _ => 0 }
     if op == "+" {
-        if both_int { return .Ok(.Int(xv.to_i64() + yv.to_i64())) }
+        if both_int { return .Ok(.Int(xi + yi)) }
         return .Ok(.Float(xv + yv))
     }
     if op == "-" {
-        if both_int { return .Ok(.Int(xv.to_i64() - yv.to_i64())) }
+        if both_int { return .Ok(.Int(xi - yi)) }
         return .Ok(.Float(xv - yv))
     }
     if op == "*" {
-        if both_int { return .Ok(.Int(xv.to_i64() * yv.to_i64())) }
+        if both_int { return .Ok(.Int(xi * yi)) }
         return .Ok(.Float(xv * yv))
     }
     if op == "/" {
@@ -3199,7 +3549,7 @@ fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env:
     }
     if op == "%" {
         if yv == 0.0 { return .Err("division by zero".clone()) }
-        if both_int { return .Ok(.Int(xv.to_i64() % yv.to_i64())) }
+        if both_int { return .Ok(.Int(xi % yi)) }
         let q = (xv / yv).to_i64()
         return .Ok(.Float(xv - q.to_f64() * yv))
     }
@@ -3303,51 +3653,246 @@ fn eval_filtered(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut
     .Ok((v, raw))
 }
 
-// Context-aware autoescaping at write time, in every mode: a plain
-// value in an unquoted attribute is attribute-encoded (spaces and
-// "=" cannot inject attributes), and a plain value in a URL
-// attribute passes scheme validation first. Safe markup is safe
-// for HTML *text* only: a macro result or capture that reaches an
-// attribute, URL, script, style, RCDATA, srcdoc, foreign-content,
-// or CDATA position through a loop variable, a macro parameter, an
-// include, or inheritance is re-encoded for that position instead
-// of being written raw, so taint cannot be laundered past the
-// lint by moving the value. Two explicit compositions keep their
-// meaning: a final |raw (explicit == 1, the author asked for raw
-// bytes; the strict lint still rejects it outside text) and a
-// final |attr/|escape/|srcdoc (explicit == 2, already encoded for
-// an attribute).
+// Context-aware autoescaping at write time, in every mode. The
+// strict lint rejects the positions no encoding can make safe;
+// this writer is the compat-mode floor under the same positions,
+// so a plain value (or safe markup laundered through a loop
+// variable, macro parameter, include, or inheritance) cannot
+// break out of the position it actually lands in:
+// - unquoted attributes are attribute-encoded;
+// - URL attributes (and meta refresh content) pass scheme
+//   validation, whatever filter the author ended with: |attr or
+//   |escape entities decode back into a scheme, so they do not
+//   bypass validation;
+// - event-handler and script positions receive the value as a
+//   JSON literal (a string stays a string, a number stays a
+//   number), never as code;
+// - style positions receive a conservatively validated CSS value
+//   or a whole-value CSS escape, and url()/@import positions a
+//   scheme-validated CSS url;
+// - srcdoc receives entity-encoded text unless the author used
+//   |srcdoc on safe HTML (unquoted srcdoc is attribute-encoded
+//   too, so spaces in the nested document cannot inject
+//   attributes onto the iframe);
+// - tag/attribute/meta/SMIL name positions receive a valid,
+//   non-dangerous name or an inert replacement.
+// A final |raw (explicit == 1) keeps its meaning everywhere: the
+// author asked for raw bytes, the strict lint rejects it outside
+// text, and the sandbox disables it. Other explicit final filters
+// keep their meaning only in the context they encode for.
+// Encode only what could split a name position into markup:
+// whitespace, "=", "/", ">", "<", "&", backtick, and controls.
+// Other punctuation is consumed as name characters by the parser
+// and passes through, so text like "(Ana)" after a literal "<"
+// is unchanged while "img src=x onerror=..." cannot split.
+fn name_encode(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let i: u64 = 0
+    loop {
+        if i >= raw.len() { break }
+        let decoded = decode_cp(raw, i)
+        let cp = decoded.0
+        if cp <= 32 || cp == 127 || cp == 61 || cp == 47 ||
+            cp == 62 || cp == 60 || cp == 38 || cp == 96 {
+            buf.push_str("&#${cp};")
+        } else {
+            push_cp(mut buf, cp)
+        }
+        i = i + decoded.1
+    }
+    buf.to_str() ?? "".clone()
+}
+
+fn dangerous_name(ctx_code: u64, lower: str) -> bool {
+    if ctx_code == 7 {
+        return lower == "script" || lower == "style" ||
+            lower == "iframe" || lower == "object" ||
+            lower == "embed" || lower == "form" || lower == "base" ||
+            lower == "meta" || lower == "link" || lower == "title" ||
+            lower == "textarea" || lower == "xmp" ||
+            lower == "noembed" || lower == "noframes" ||
+            lower == "noscript" || lower == "plaintext" ||
+            lower == "svg" || lower == "math" ||
+            lower == "annotation-xml" || lower == "body" ||
+            lower == "html" || lower == "head" || lower == "frame" ||
+            lower == "frameset" || lower == "applet" ||
+            lower == "isindex" || lower == "keygen" ||
+            lower == "image" || lower == "listing"
+    }
+    if ctx_code == 25 || ctx_code == 26 {
+        return sensitive_http_equiv(lower) || lower == "utf-7"
+    }
+    // Attribute-name and SMIL attributeName positions.
+    is_event_attr(lower) || is_url_attr(lower) ||
+        lower == "style" || lower == "srcdoc" ||
+        lower == "attributename" || lower == "http-equiv" ||
+        lower == "charset" || lower == "is"
+}
+
 fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64, explicit: u64) {
     if ctx_code == 0 || explicit == 1 {
         write_value(mut out, v, raw)
         return
     }
-    if explicit == 2 && is_safe(v) {
+    let d = display(v)
+    if ctx_code == 9 || ctx_code == 14 {
+        // Event handler: data as a JSON literal, unless the
+        // author already encoded it with |json/|js.
+        let rendered = if explicit == 3 { d.clone() } else { json_encode(v) }
+        if ctx_code == 9 {
+            escape_into(mut out, rendered)
+        } else {
+            out.push_str(attr_encode(rendered))
+        }
+        return
+    }
+    if ctx_code == 3 {
+        if explicit == 3 {
+            out.push_str(d)
+        } else {
+            out.push_str(json_encode(v))
+        }
+        return
+    }
+    if ctx_code == 7 || ctx_code == 8 || ctx_code == 25 ||
+        ctx_code == 26 || ctx_code == 27 || ctx_code == 28 {
+        let lower = case_map(d, false)
+        if valid_name_literal(d) && !dangerous_name(ctx_code, lower) {
+            out.push_str(d)
+        } else if valid_name_literal(d) {
+            out.push_str("x-blocked")
+        } else {
+            out.push_str(name_encode(d))
+        }
+        return
+    }
+    if ctx_code == 13 {
+        if explicit == 5 {
+            write_value(mut out, v, true)
+        } else {
+            escape_into(mut out, d)
+        }
+        return
+    }
+    if ctx_code == 22 {
+        if explicit == 5 {
+            out.push_str(attr_encode(d))
+        } else {
+            out.push_str(attr_encode(escape_html(d)))
+        }
+        return
+    }
+    if ctx_code == 20 || ctx_code == 21 {
+        let rendered = if explicit == 7 || explicit == 8 ||
+            explicit == 10 {
+            d.clone()
+        } else {
+            meta_content_value(d)
+        }
+        if ctx_code == 20 {
+            escape_into(mut out, rendered)
+        } else {
+            out.push_str(attr_encode(rendered))
+        }
+        return
+    }
+    if ctx_code == 4 || ctx_code == 12 || ctx_code == 15 ||
+        ctx_code == 23 || ctx_code == 24 || ctx_code == 29 ||
+        ctx_code == 30 || ctx_code == 31 || ctx_code == 32 {
+        let in_element = ctx_code == 4 || ctx_code == 23 ||
+            ctx_code == 24
+        let unquoted = ctx_code == 15 || ctx_code == 31 ||
+            ctx_code == 32
+        let url_ctx = ctx_code == 23 || ctx_code == 29 ||
+            ctx_code == 31
+        let danger_ctx = ctx_code == 24 || ctx_code == 30 ||
+            ctx_code == 32
+        let numeric_value = match v {
+            .Int(_) => true,
+            .Float(_) => true,
+            _ => false,
+        }
+        let rendered = if danger_ctx {
+            if explicit == 10 || numeric_value {
+                d.clone()
+            } else {
+                "\\23 ".clone()
+            }
+        } else if url_ctx {
+            if explicit == 9 || explicit == 7 || explicit == 8 ||
+                explicit == 10 {
+                d.clone()
+            } else {
+                css_escape(safe_url(d))
+            }
+        } else if explicit == 6 || explicit == 9 {
+            d.clone()
+        } else if css_value_safe(d) {
+            d.clone()
+        } else {
+            css_escape(d)
+        }
+        if in_element {
+            out.push_str(rendered)
+        } else if unquoted {
+            out.push_str(attr_encode(rendered))
+        } else {
+            escape_into(mut out, rendered)
+        }
+        return
+    }
+    if ctx_code == 10 || ctx_code == 11 {
+        let rendered = if explicit == 7 || explicit == 8 ||
+            explicit == 10 {
+            d.clone()
+        } else {
+            safe_url(d)
+        }
+        if ctx_code == 10 {
+            escape_into(mut out, rendered)
+        } else {
+            out.push_str(attr_encode(rendered))
+        }
+        return
+    }
+    if ctx_code == 2 {
+        if explicit == 2 {
+            write_value(mut out, v, true)
+        } else {
+            out.push_str(attr_encode(d))
+        }
+        return
+    }
+    if (explicit == 2 || explicit == 4 || explicit == 5) &&
+        is_safe(v) &&
+        (ctx_code == 1 || ctx_code == 5 || ctx_code == 16) {
+        // Already encoded for a quoted attribute / RCDATA /
+        // foreign text: the entities decode to the intended
+        // value there and cannot break out.
         write_value(mut out, v, true)
         return
     }
-    if ctx_code == 2 || ctx_code == 14 || ctx_code == 15 {
-        out.push_str(attr_encode(display(v)))
-        return
-    }
-    if ctx_code == 11 {
-        out.push_str(attr_encode(safe_url(display(v))))
-        return
-    }
-    if ctx_code == 10 {
-        escape_into(mut out, safe_url(display(v)))
-        return
-    }
-    escape_into(mut out, display(v))
+    escape_into(mut out, d)
 }
 
 // Explicit-encoding classification of an output expression, from
-// its final filter: 1 = final |raw, 2 = final |attr/|escape/|srcdoc.
+// its final filter: 1 = |raw, 2 = |attr, 3 = |json/|js,
+// 4 = |escape, 5 = |srcdoc, 6 = |css/|cssident,
+// 7 = |url/|urlencode, 8 = |slugify, 9 = |cssurl,
+// 10 = a numeric filter, 0 = anything else.
 fn expr_explicit(expr: Expr) -> u64 {
     let codes = expr_filter_codes(expr)
     let last = last_code(codes)
     if last == 1 { return 1 }
-    if last == 3 || last == 2 || last == 11 { return 2 }
+    if last == 3 { return 2 }
+    if last == 6 || last == 7 { return 3 }
+    if last == 2 { return 4 }
+    if last == 11 { return 5 }
+    if last == 8 || last == 9 { return 6 }
+    if last == 4 || last == 5 { return 7 }
+    if last == 12 { return 8 }
+    if last == 10 { return 9 }
+    if is_numeric_code(last) { return 10 }
     0
 }
 
@@ -3715,7 +4260,8 @@ fn find_tag_close(src: str, from: u64, close_pat: str) -> Option<u64> {
             else if b == quote { quote = 0 }
         } else if b == 34 || b == 39 {
             quote = b
-        } else if src[i..i + 2] == close_pat {
+        } else if src.byte(i) == close_pat.byte(0) &&
+            src.byte(i + 1) == close_pat.byte(1) {
             return .Some(i)
         }
         i = i + 1
@@ -3776,7 +4322,8 @@ fn collect_imports(nodes: Vec<Node>) -> Vec<ImportSpec> {
 fn skip_leading_comments(src: str) -> u64 {
     let pos = skip_ws(src, 0)
     loop {
-        if pos + 1 < src.len() && src[pos..pos + 2] == "{#" {
+        if pos + 1 < src.len() && src.byte(pos) == 123 &&
+            src.byte(pos + 1) == 35 {
             let close = find_opt(src, "#}", pos + 2)
             if close is .None { return pos }
             pos = skip_ws(src, (close ?? pos) + 2)
@@ -3807,7 +4354,16 @@ fn skip_leading_comments(src: str) -> u64 {
 // attribute (unquoted), 16 foreign-content text (inside svg/math
 // but outside an HTML integration point), 17 CDATA section,
 // 18 incomplete CDATA opener, 19 ambiguous (too many possible
-// states after control flow; dynamic output is rejected).
+// states after control flow; dynamic output is rejected),
+// 20 meta content attribute (quoted), 21 meta content (unquoted),
+// 22 srcdoc attribute (unquoted), 23 style element url()/@import
+// context, 24 style element expression()/behavior context,
+// 25 meta http-equiv/charset attribute (quoted), 26 the same
+// unquoted, 27 SMIL attributeName (quoted), 28 the same unquoted,
+// 29 style attribute (quoted) url()/@import context, 30 style
+// attribute (quoted) expression()/behavior context, 31 style
+// attribute (unquoted) url()/@import context, 32 style attribute
+// (unquoted) expression()/behavior context.
 //
 // Control flow is a may-analysis, not a single threaded scan: an
 // if/elif/else merges the end state of every branch (plus the
@@ -3852,6 +4408,23 @@ struct HtmlState {
     aux2: u64
     slash: u64
     end_tag: u64
+    // Literal attributes of the tag being scanned, as
+    // "name=normalized-value" entries (first occurrence wins, as
+    // in the HTML parser), plus the names of attributes whose
+    // value contained an output node. This is what lets the lint
+    // see <meta http-equiv="refresh" content="..."> in either
+    // attribute order and <annotation-xml encoding="text/html">.
+    tag_attrs: Vec<str>
+    tag_dyn_attrs: Vec<str>
+    // A meta content output whose form would be unsafe if the tag
+    // turns out to be a refresh/policy meta, recorded until the
+    // tag closes and the http-equiv value is known.
+    meta_pending: u64
+    meta_violation: u64
+    // Lowercased, whitespace-stripped tail of the literal CSS in
+    // the current style element/attribute, for url()/@import and
+    // expression()/behavior sub-contexts.
+    css_tail: str
 }
 
 fn html_fresh() -> HtmlState {
@@ -3860,6 +4433,8 @@ fn html_fresh() -> HtmlState {
         value_prefix: "".clone(), value_outputs: 0, raw_tag: "".clone(),
         aux: 0, stack: Vec.new<str>(), alts: Vec.new<HtmlState>(),
         sub: 0, open_prog: 0, aux2: 0, slash: 0, end_tag: 0,
+        tag_attrs: Vec.new<str>(), tag_dyn_attrs: Vec.new<str>(),
+        meta_pending: 0, meta_violation: 0, css_tail: "".clone(),
     }
 }
 
@@ -3878,9 +4453,9 @@ fn is_alpha_byte(b: u8) -> bool {
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
 
-fn is_integration_tag(tag: str) -> bool {
-    tag == "foreignobject" || tag == "desc" || tag == "mtext" ||
-        tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms"
+fn is_math_text_integration_tag(tag: str) -> bool {
+    tag == "mtext" || tag == "mi" || tag == "mo" || tag == "mn" ||
+        tag == "ms"
 }
 
 fn is_breakout_tag(tag: str) -> bool {
@@ -3899,9 +4474,30 @@ fn is_breakout_tag(tag: str) -> bool {
 }
 
 fn foreign_active(st: HtmlState) -> bool {
-    if st.stack.is_empty() { return false }
+    // Scan from the top: generic foreign elements ("foreign:style")
+    // are transparent, an svg/math root means foreign content, and
+    // an HTML integration point above it means HTML rules again.
+    let i = st.stack.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let entry = st.stack[i]
+        if entry.starts_with("foreign:") {
+            // keep scanning outward
+        } else {
+            return entry == "svg" || entry == "math"
+        }
+    }
+    false
+}
+
+fn foreign_top_tag(st: HtmlState) -> str {
+    if st.stack.is_empty() { return "".clone() }
     let top = st.stack[st.stack.len() - 1]
-    top == "svg" || top == "math"
+    if top.starts_with("foreign:") {
+        return top[8..top.len()].clone()
+    }
+    "".clone()
 }
 
 fn pop_stack_to(mut st: HtmlState, tag: str) {
@@ -3909,7 +4505,7 @@ fn pop_stack_to(mut st: HtmlState, tag: str) {
     loop {
         if i == 0 { break }
         i = i - 1
-        if st.stack[i] == tag {
+        if st.stack[i] == tag || st.stack[i] == "foreign:${tag}" {
             loop {
                 if st.stack.len() <= i { break }
                 let _ = try st.stack.pop()
@@ -3917,6 +4513,180 @@ fn pop_stack_to(mut st: HtmlState, tag: str) {
             break
         }
     }
+}
+
+
+// Normalize a literal attribute value for keyword comparison:
+// character references are decoded (the parser decodes them before
+// the value is matched) and case is folded. Whitespace is kept:
+// annotation-xml encoding matching is exact, so " text/html "
+// must not classify as an integration point. The meta refresh
+// comparison trims separately, where over-classifying is the
+// safe direction.
+fn normalize_attr_value(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    loop {
+        if i >= raw.len() { break }
+        let b = raw.byte(i)
+        if b == 38 {
+            let semi = find_opt(raw, ";", i)
+            if semi is .Some(end) && end > i + 1 && end - i <= 10 {
+                let body = raw[i + 1..end]
+                let decoded = "".clone()
+                if body == "amp" { decoded = "&".clone() }
+                else if body == "lt" { decoded = "<".clone() }
+                else if body == "gt" { decoded = ">".clone() }
+                else if body == "quot" { decoded = "\"".clone() }
+                else if body == "apos" { decoded = "'".clone() }
+                else if body == "nbsp" { decoded = " ".clone() }
+                else if body.starts_with("#x") || body.starts_with("#X") {
+                    let n: u64 = 0
+                    let ok = body.len() > 2
+                    let j: u64 = 2
+                    loop {
+                        if j >= body.len() { break }
+                        let d = body.byte(j)
+                        let v: u64 = 99
+                        if d >= 48 && d <= 57 { v = (d - 48).to_u64() }
+                        else if d >= 97 && d <= 102 { v = (d - 87).to_u64() }
+                        else if d >= 65 && d <= 70 { v = (d - 55).to_u64() }
+                        if v > 15 { ok = false } else { n = n * 16 + v }
+                        j = j + 1
+                    }
+                    if ok && n > 0 && n < 128 { decoded = byte_str(n.to_u8()) }
+                } else if body.starts_with("#") {
+                    let n: u64 = 0
+                    let ok = body.len() > 1
+                    let j: u64 = 1
+                    loop {
+                        if j >= body.len() { break }
+                        let d = body.byte(j)
+                        if d < 48 || d > 57 { ok = false }
+                        else { n = n * 10 + (d - 48).to_u64() }
+                        j = j + 1
+                    }
+                    if ok && n > 0 && n < 128 { decoded = byte_str(n.to_u8()) }
+                }
+                if !decoded.is_empty() {
+                    buf.push_str(decoded)
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        buf.push_byte(lower_byte(b))
+        i = i + 1
+    }
+    buf.to_str() ?? "".clone()
+}
+
+// Record the attribute whose value just ended on the tag being
+// scanned. Duplicate attributes keep the first occurrence, as in
+// the HTML parser.
+fn record_tag_attr(mut st: HtmlState) {
+    if st.attr.is_empty() { return }
+    let seen = false
+    for entry in st.tag_attrs {
+        if entry.starts_with("${st.attr}=") { seen = true }
+    }
+    if st.tag_dyn_attrs.contains(st.attr) { seen = true }
+    if seen { return }
+    if st.value_outputs > 0 {
+        st.tag_dyn_attrs.push(st.attr.clone())
+    } else {
+        st.tag_attrs.push("${st.attr}=${normalize_attr_value(st.value_prefix)}")
+    }
+}
+
+// First literal value of an attribute on the tag being scanned,
+// or "" when absent or dynamic (see tag_dyn_attrs for the latter).
+fn tag_attr_value(st: HtmlState, name: str) -> str {
+    for entry in st.tag_attrs {
+        if entry.starts_with("${name}=") {
+            return entry[name.len() + 1..entry.len()].clone()
+        }
+    }
+    "".clone()
+}
+
+fn tag_attr_present(st: HtmlState, name: str) -> bool {
+    for entry in st.tag_attrs {
+        if entry.starts_with("${name}=") { return true }
+    }
+    st.tag_dyn_attrs.contains(name)
+}
+
+// http-equiv values whose content attribute is a URL or a policy,
+// not inert text: refresh navigates, the CSP forms set policy,
+// content-type picks a charset, x-ua-compatible picks an IE
+// document mode, default-style selects a stylesheet by title, and
+// set-cookie was a cookie sink in older engines.
+fn sensitive_http_equiv(raw_value: str) -> bool {
+    let value = raw_value.trim()
+    value == "refresh" || value == "content-security-policy" ||
+        value == "content-security-policy-report-only" ||
+        value == "content-type" || value == "x-ua-compatible" ||
+        value == "default-style" || value == "set-cookie"
+}
+
+// Append one literal CSS byte to the sub-context tail.
+fn css_tail_push(mut st: HtmlState, b: u8) {
+    if is_ws(b) { return }
+    st.css_tail.push(byte_str(lower_byte(b)))
+    if st.css_tail.len() > 512 {
+        st.css_tail = st.css_tail[st.css_tail.len() - 256..st.css_tail.len()].clone()
+    }
+}
+
+fn last_index_of(hay: str, needle: str) -> u64 {
+    let found = hay.len()
+    let from: u64 = 0
+    loop {
+        let hit = find_opt(hay, needle, from)
+        if hit is .None { break }
+        let at = match hit { .Some(v) => v, .None => hay.len() }
+        found = at
+        from = at + 1
+    }
+    found
+}
+
+// CSS sub-context of an output position from the literal tail:
+// 0 ordinary declaration/selector, 1 inside url() or an @import
+// statement (a URL position), 2 inside expression() or a
+// behavior/-moz-binding declaration (a script-loading position in
+// legacy engines; no dynamic value is safe there).
+fn css_context_kind(tail: str) -> u64 {
+    let expr_at = last_index_of(tail, "expression(")
+    if expr_at < tail.len() {
+        let close_at = last_index_of(tail, ")")
+        if close_at < expr_at || close_at >= tail.len() { return 2 }
+    }
+    let seg_start = last_index_of(tail, ";")
+    let brace_at = last_index_of(tail, "{")
+    let seg_from = 0
+    if seg_start < tail.len() && seg_start + 1 > seg_from {
+        seg_from = seg_start + 1
+    }
+    if brace_at < tail.len() && brace_at + 1 > seg_from {
+        seg_from = brace_at + 1
+    }
+    let segment = tail[seg_from..tail.len()]
+    if segment.starts_with("behavior:") ||
+        segment.starts_with("-moz-binding:") {
+        return 2
+    }
+    let url_at = last_index_of(tail, "url(")
+    if url_at < tail.len() {
+        let close_at = last_index_of(tail, ")")
+        if close_at < url_at || close_at >= tail.len() { return 1 }
+    }
+    let import_at = last_index_of(tail, "@import")
+    if import_at < tail.len() && import_at >= seg_from {
+        return 1
+    }
+    0
 }
 
 // Advance a literal-sequence matcher by one byte. Overlap handling
@@ -3941,14 +4711,65 @@ fn html_after_open(input: HtmlState) -> HtmlState {
     let self_closed = st.slash == 1
     st.slash = 0
     st.end_tag = 0
+    // A meta tag is only known to be a refresh/policy meta once
+    // the whole tag has been scanned: content may precede
+    // http-equiv. A pending unsafe content output plus a
+    // sensitive (or dynamic) http-equiv is the violation; the
+    // lint walk records it from this flag.
+    if st.tag == "meta" && st.meta_pending == 1 {
+        let equiv = tag_attr_value(st, "http-equiv")
+        if sensitive_http_equiv(equiv) ||
+            st.tag_dyn_attrs.contains("http-equiv") {
+            st.meta_violation = 1
+        }
+    }
+    // HTML integration points, per the HTML parser: SVG
+    // foreignObject/desc/title, MathML text integration points
+    // (mtext/mi/mo/mn/ms inside math), and annotation-xml whose
+    // literal encoding is text/html or application/xhtml+xml.
+    // The same names in the other foreign vocabulary (desc in
+    // math, mtext in svg, annotation-xml without that encoding)
+    // stay foreign content.
+    // Nearest foreign root, looking through generic foreign
+    // elements: <svg><g><desc> is still an integration point.
+    let top = "".clone()
+    let si = st.stack.len()
+    loop {
+        if si == 0 { break }
+        si = si - 1
+        if !st.stack[si].starts_with("foreign:") {
+            top = st.stack[si].clone()
+            break
+        }
+    }
+    let encoding = tag_attr_value(st, "encoding")
+    let integration = (top == "svg" &&
+            (st.tag == "foreignobject" || st.tag == "desc" ||
+             st.tag == "title")) ||
+        (top == "math" && is_math_text_integration_tag(st.tag)) ||
+        (top == "math" && st.tag == "annotation-xml" &&
+            (encoding == "text/html" ||
+             encoding == "application/xhtml+xml"))
     if st.tag == "svg" || st.tag == "math" {
         if !self_closed { st.stack.push(st.tag.clone()) }
         st.mode = 0
-    } else if is_integration_tag(st.tag) && was_foreign {
+    } else if integration {
         if !self_closed { st.stack.push(st.tag.clone()) }
         st.mode = 0
     } else if was_foreign && is_breakout_tag(st.tag) {
         st.stack = Vec.new<str>()
+        st.mode = 0
+    } else if was_foreign {
+        // Foreign elements are not rawtext/RCDATA/plaintext, even
+        // when named script/style/title/textarea: their children
+        // are parsed as foreign content, breakout tags inside them
+        // still break out, and only the matching end tag closes
+        // them. (A foreign <style>/<script> still gives its text
+        // a style/script context in html_context_one.)
+        if !self_closed {
+            st.stack.push("foreign:${st.tag}")
+            if st.tag == "style" { st.css_tail = "".clone() }
+        }
         st.mode = 0
     } else if st.tag == "script" || st.tag == "style" {
         if self_closed && was_foreign {
@@ -3960,6 +4781,7 @@ fn html_after_open(input: HtmlState) -> HtmlState {
             st.sub = 0
             st.open_prog = 0
             st.aux2 = 0
+            if st.tag == "style" { st.css_tail = "".clone() }
         }
     } else if st.tag == "title" || st.tag == "textarea" {
         if self_closed && was_foreign {
@@ -3990,6 +4812,9 @@ fn html_after_open(input: HtmlState) -> HtmlState {
         st.mode = 0
     }
     st.attr = "".clone()
+    st.tag_attrs = Vec.new<str>()
+    st.tag_dyn_attrs = Vec.new<str>()
+    st.meta_pending = 0
     st
 }
 
@@ -4001,6 +4826,12 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
         if i >= text.len() { break }
         let b = text.byte(i)
         let advance = true
+        if (st.mode == 9 && st.raw_tag == "style") ||
+            (st.mode == 0 && foreign_top_tag(st) == "style") ||
+            ((st.mode == 7 || st.mode == 8) && st.attr == "style" &&
+             !(st.mode == 7 && b == st.quote)) {
+            css_tail_push(mut st, b)
+        }
         if st.mode == 0 {
             if b == 60 { st.mode = 1 }
         } else if st.mode == 1 {
@@ -4009,6 +4840,9 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.tag = "".clone()
                 st.tag.push(byte_str(lower_byte(b)))
                 st.slash = 0
+                st.tag_attrs = Vec.new<str>()
+                st.tag_dyn_attrs = Vec.new<str>()
+                st.meta_pending = 0
             } else if b == 47 {
                 st.mode = 13
             } else if b == 33 {
@@ -4025,6 +4859,9 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.mode = 18
                 st.tag = "".clone()
                 st.tag.push(byte_str(lower_byte(b)))
+                st.tag_attrs = Vec.new<str>()
+                st.tag_dyn_attrs = Vec.new<str>()
+                st.meta_pending = 0
             } else if b == 62 {
                 st.mode = 0
             } else {
@@ -4043,11 +4880,15 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.tag.push(byte_str(lower_byte(b)))
             }
         } else if st.mode == 14 {
+            // "<!>" is a complete bogus comment: the ">" closes it
+            // here, it does not start one that swallows the next tag.
             if b == 45 { st.mode = 15 }
+            else if b == 62 { st.mode = 0 }
             else if b == 91 && foreign_active(st) { st.mode = 24; st.open_prog = 1 }
             else { st.mode = 12; st.end_tag = 0 }
         } else if st.mode == 15 {
             if b == 45 { st.mode = 11; st.aux = 0; st.open_prog = 0 }
+            else if b == 62 { st.mode = 0 }
             else { st.mode = 12; st.end_tag = 0 }
         } else if st.mode == 11 {
             // HTML comment. Abrupt closings <!--> and <!---> and
@@ -4139,6 +4980,8 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.mode = 5
             } else if b == 61 {
                 st.mode = 6
+                st.value_prefix = "".clone()
+                st.value_outputs = 0
             } else if b == 47 {
                 st.mode = 3
                 st.slash = 1
@@ -4152,6 +4995,8 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 // still after the attribute name
             } else if b == 61 {
                 st.mode = 6
+                st.value_prefix = "".clone()
+                st.value_outputs = 0
             } else if b == 47 {
                 st.mode = 3
                 st.slash = 1
@@ -4170,16 +5015,23 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.quote = b
                 st.value_prefix = "".clone()
                 st.value_outputs = 0
+                if st.attr == "style" { st.css_tail = "".clone() }
             } else if b == 62 {
+                record_tag_attr(mut st)
                 st = html_after_open(st)
             } else {
                 st.mode = 8
                 st.value_prefix = "".clone()
                 st.value_outputs = 0
+                if st.attr == "style" {
+                    st.css_tail = "".clone()
+                    css_tail_push(mut st, b)
+                }
                 if st.value_prefix.len() < 64 && b < 128 { st.value_prefix.push(byte_str(b)) }
             }
         } else if st.mode == 7 {
             if b == st.quote {
+                record_tag_attr(mut st)
                 st.mode = 3
                 st.attr = "".clone()
                 st.slash = 0
@@ -4188,10 +5040,12 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
             }
         } else if st.mode == 8 {
             if is_ws(b) {
+                record_tag_attr(mut st)
                 st.mode = 3
                 st.attr = "".clone()
                 st.slash = 0
             } else if b == 62 {
+                record_tag_attr(mut st)
                 st = html_after_open(st)
             } else if st.value_outputs == 0 && st.value_prefix.len() < 64 && b < 128 {
                 st.value_prefix.push(byte_str(b))
@@ -4287,7 +5141,9 @@ fn states_of(st: HtmlState) -> Vec<HtmlState> {
 
 fn state_key(st: HtmlState) -> str {
     let stack_key = std.text.join(st.stack, ",")
-    "${st.mode}|${st.tag}|${st.attr}|${st.quote}|${st.value_prefix}|${st.value_outputs}|${st.raw_tag}|${st.aux}|${stack_key}|${st.sub}|${st.open_prog}|${st.aux2}|${st.slash}|${st.end_tag}"
+    let attrs_key = std.text.join(st.tag_attrs, ",")
+    let dyn_key = std.text.join(st.tag_dyn_attrs, ",")
+    "${st.mode}|${st.tag}|${st.attr}|${st.quote}|${st.value_prefix}|${st.value_outputs}|${st.raw_tag}|${st.aux}|${stack_key}|${st.sub}|${st.open_prog}|${st.aux2}|${st.slash}|${st.end_tag}|${attrs_key}|${dyn_key}|${st.meta_pending}|${st.meta_violation}|${st.css_tail}"
 }
 
 // Merge possible states after control flow. Past the cap the
@@ -4337,7 +5193,10 @@ fn html_after_output(input: HtmlState) -> HtmlState {
         let st = one.clone()
         if st.mode == 6 || st.mode == 7 || st.mode == 8 {
             st.value_outputs = st.value_outputs + 1
-            if st.mode == 6 { st.mode = 8 }
+            if st.mode == 6 {
+                st.mode = 8
+                if st.attr == "style" { st.css_tail = "".clone() }
+            }
         }
         updated.push(st)
     }
@@ -4345,24 +5204,35 @@ fn html_after_output(input: HtmlState) -> HtmlState {
 }
 
 fn is_url_attr(attr: str) -> bool {
+    // Namespace declarations and xml:base are URI positions too:
+    // a dynamic xmlns can rebind the vocabulary an element is
+    // read in, and xml:base retargets every relative reference
+    // under it in XML/SVG processing. xlink:role/arcrole are URI
+    // references like xlink:href.
     attr == "href" || attr == "src" || attr == "action" ||
         attr == "formaction" || attr == "cite" || attr == "poster" ||
         attr == "data" || attr == "background" || attr == "longdesc" ||
         attr == "manifest" || attr == "ping" || attr == "xlink:href" ||
+        attr == "xlink:role" || attr == "xlink:arcrole" ||
         attr == "code" || attr == "codebase" || attr == "dynsrc" ||
         attr == "lowsrc" || attr == "usemap" || attr == "profile" ||
-        attr == "xmlns:xlink" || attr == "archive" ||
+        attr == "xmlns" || attr.starts_with("xmlns:") ||
+        attr == "xml:base" || attr == "archive" ||
         attr == "classid" || attr == "icon" || attr == "srcset" ||
         attr == "imagesrcset"
+}
+
+fn is_smil_tag(tag: str) -> bool {
+    tag == "animate" || tag == "set" ||
+        tag == "animatemotion" || tag == "animatecolor" ||
+        tag == "animatetransform"
 }
 
 // SMIL animation can retarget an href at runtime, so the animated
 // value attributes of animate/set elements are URL positions.
 fn is_smil_url_attr(tag: str, attr: str) -> bool {
-    let smil = tag == "animate" || tag == "set" ||
-        tag == "animatemotion" || tag == "animatecolor" ||
-        tag == "animatetransform"
-    smil && (attr == "values" || attr == "to" || attr == "from" || attr == "by")
+    is_smil_tag(tag) &&
+        (attr == "values" || attr == "to" || attr == "from" || attr == "by")
 }
 
 fn is_event_attr(attr: str) -> bool {
@@ -4373,13 +5243,28 @@ fn is_event_attr(attr: str) -> bool {
 fn html_context_one(st: HtmlState) -> (u64, str) {
     if st.mode == 0 {
         if foreign_active(st) {
+            let ftag = foreign_top_tag(st)
+            if ftag == "style" {
+                let kind = css_context_kind(st.css_tail)
+                if kind == 2 { return (24, "svg style element expression/behavior context".clone()) }
+                if kind == 1 { return (23, "svg style element url() context".clone()) }
+                return (4, "svg style element".clone())
+            }
+            if ftag == "script" {
+                return (3, "svg script element".clone())
+            }
             return (16, "foreign content <${st.stack[st.stack.len() - 1]}>".clone())
         }
         return (0, "html text".clone())
     }
     if st.mode == 9 || st.mode == 21 {
         if st.raw_tag == "script" { return (3, "script element".clone()) }
-        if st.raw_tag == "style" { return (4, "style element".clone()) }
+        if st.raw_tag == "style" {
+            let kind = css_context_kind(st.css_tail)
+            if kind == 2 { return (24, "style element expression/behavior context".clone()) }
+            if kind == 1 { return (23, "style element url() context".clone()) }
+            return (4, "style element".clone())
+        }
         if st.raw_tag == "title" || st.raw_tag == "textarea" {
             return (5, "rcdata <${st.raw_tag}>".clone())
         }
@@ -4395,20 +5280,50 @@ fn html_context_one(st: HtmlState) -> (u64, str) {
     }
     if st.mode == 6 || st.mode == 8 {
         if is_event_attr(st.attr) { return (14, "event-handler attribute ${st.attr}".clone()) }
-        if st.attr == "srcdoc" { return (13, "srcdoc attribute".clone()) }
+        if st.attr == "srcdoc" { return (22, "unquoted srcdoc attribute".clone()) }
+        if st.tag == "meta" && st.attr == "content" {
+            return (21, "unquoted meta content attribute".clone())
+        }
+        if st.tag == "meta" &&
+            (st.attr == "http-equiv" || st.attr == "charset") {
+            return (26, "unquoted meta ${st.attr} attribute".clone())
+        }
+        if is_smil_tag(st.tag) && st.attr == "attributename" {
+            return (28, "unquoted smil attributeName".clone())
+        }
         if is_url_attr(st.attr) || is_smil_url_attr(st.tag, st.attr) {
             return (11, "unquoted url attribute ${st.attr}".clone())
         }
-        if st.attr == "style" { return (15, "unquoted style attribute".clone()) }
+        if st.attr == "style" {
+            let kind = css_context_kind(st.css_tail)
+            if kind == 2 { return (32, "unquoted style attribute expression/behavior context".clone()) }
+            if kind == 1 { return (31, "unquoted style attribute url() context".clone()) }
+            return (15, "unquoted style attribute".clone())
+        }
         return (2, "unquoted attribute ${st.attr}".clone())
     }
     if st.mode == 7 {
         if is_event_attr(st.attr) { return (9, "event-handler attribute ${st.attr}".clone()) }
         if st.attr == "srcdoc" { return (13, "srcdoc attribute".clone()) }
+        if st.tag == "meta" && st.attr == "content" {
+            return (20, "meta content attribute".clone())
+        }
+        if st.tag == "meta" &&
+            (st.attr == "http-equiv" || st.attr == "charset") {
+            return (25, "meta ${st.attr} attribute".clone())
+        }
+        if is_smil_tag(st.tag) && st.attr == "attributename" {
+            return (27, "smil attributeName".clone())
+        }
         if is_url_attr(st.attr) || is_smil_url_attr(st.tag, st.attr) {
             return (10, "url attribute ${st.attr}".clone())
         }
-        if st.attr == "style" { return (12, "style attribute".clone()) }
+        if st.attr == "style" {
+            let kind = css_context_kind(st.css_tail)
+            if kind == 2 { return (30, "style attribute expression/behavior context".clone()) }
+            if kind == 1 { return (29, "style attribute url() context".clone()) }
+            return (12, "style attribute".clone())
+        }
         return (1, "quoted attribute ${st.attr}".clone())
     }
     (7, "tag name position".clone())
@@ -4421,8 +5336,12 @@ fn context_rank(code: u64) -> u64 {
     if code == 18 { return 88 }
     if code == 6 { return 85 }
     if code == 3 { return 80 }
-    if code == 13 { return 75 }
+    if code == 13 || code == 22 { return 75 }
+    if code == 24 || code == 30 || code == 32 { return 74 }
+    if code == 23 || code == 29 || code == 31 { return 73 }
+    if code == 25 || code == 26 || code == 27 || code == 28 { return 72 }
     if code == 4 || code == 12 || code == 15 { return 70 }
+    if code == 20 || code == 21 { return 68 }
     if code == 11 { return 65 }
     if code == 10 { return 60 }
     if code == 2 { return 55 }
@@ -4600,7 +5519,8 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
     if code == 0 { return "".clone() }
     let literal = expr_literal_text(expr)
     if literal is .Some(text) {
-        if (code == 7 || code == 8) && !valid_name_literal(text) {
+        if (code == 7 || code == 8 || code == 25 || code == 26 ||
+            code == 27 || code == 28) && !valid_name_literal(text) {
             return unsafe_context_error(position, "literal is not a valid name; use literal allowlist branches")
         }
         return "".clone()
@@ -4618,6 +5538,13 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
     if code == 7 || code == 8 {
         return unsafe_context_error(position, "dynamic output cannot be escaped into a name position; use literal allowlist branches or data-* attributes with |attr")
     }
+    if code == 25 || code == 26 || code == 27 || code == 28 {
+        // meta http-equiv/charset and SMIL attributeName choose
+        // what the element does: data there can turn a literal
+        // content/values payload into a refresh, a policy, or an
+        // event handler. Literal allowlist branches only.
+        return unsafe_context_error(position, "dynamic output cannot choose this name; use literal allowlist branches")
+    }
     if code == 6 {
         return unsafe_context_error(position, "dynamic output inside an html comment can close it; move the value into markup")
     }
@@ -4630,11 +5557,27 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
         if json_raw || is_numeric_code(last) { return "".clone() }
         return unsafe_context_error(position, "only |json|raw, |js|raw, or a numeric filter may output into a script element")
     }
-    if code == 4 {
+    if code == 4 || code == 23 || code == 24 {
+        if is_numeric_code(last) { return "".clone() }
+        if code == 24 {
+            return unsafe_context_error(position, "dynamic output inside expression() or a behavior/-moz-binding declaration loads script in legacy engines; remove the declaration")
+        }
+        if code == 23 {
+            // Inside url()/@import the value is a URL: |css and
+            // |cssident escapes are decoded by the CSS parser
+            // back into a scheme, so only a scheme-validated or
+            // component-encoded form may land here.
+            let cssurl_raw = codes.len() >= 2 && last == 1 &&
+                codes[codes.len() - 2] == 10
+            if last == 10 || last == 5 || last == 12 || cssurl_raw {
+                return "".clone()
+            }
+            return unsafe_context_error(position, "a css url()/@import position needs |cssurl for a whole url, or |urlencode/|slugify for a component")
+        }
         let css_final = last == 8 || last == 9 || last == 10
         let css_raw = codes.len() >= 2 && last == 1 &&
             (codes[codes.len() - 2] == 8 || codes[codes.len() - 2] == 9 || codes[codes.len() - 2] == 10)
-        if css_final || css_raw || is_numeric_code(last) { return "".clone() }
+        if css_final || css_raw { return "".clone() }
         return unsafe_context_error(position, "only |css, |cssident, |cssurl, or a numeric filter may output into a style element")
     }
     if code == 5 || code == 17 {
@@ -4652,14 +5595,64 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
     if code == 18 || code == 19 {
         return unsafe_context_error(position, "dynamic output cannot be proven safe in this position; restructure the template so the html context is unambiguous")
     }
-    if code == 13 {
+    if code == 13 || code == 22 {
         if last == 11 && !has_raw { return "".clone() }
-        return unsafe_context_error(position, "srcdoc values are entity-decoded into a nested document; only |srcdoc on safe html may output here")
+        return unsafe_context_error(position, "srcdoc values are entity-decoded into a nested document; only |srcdoc on safe html may output here, and quote the attribute")
     }
-    if code == 12 || code == 15 {
+    if code == 20 || code == 21 {
+        if has_raw {
+            return unsafe_context_error(position, "|raw in a meta content attribute bypasses refresh/policy validation; use |url")
+        }
+        let equiv = tag_attr_value(st, "http-equiv")
+        let referrer = tag_attr_value(st, "name").trim() == "referrer"
+        if sensitive_http_equiv(equiv) || referrer {
+            if equiv.trim() == "refresh" {
+                if last == 4 { return "".clone() }
+                if last == 5 && proven_url_component(st) { return "".clone() }
+                if last == 12 || is_numeric_code(last) { return "".clone() }
+                return unsafe_context_error(position, "meta refresh content is a url position: use |url for the target, or a component filter after a literal path/query prefix")
+            }
+            if last == 5 || last == 12 || is_numeric_code(last) {
+                return "".clone()
+            }
+            return unsafe_context_error(position, "meta policy content cannot take a plain value; use |urlencode, |slugify, or a numeric filter for the dynamic part")
+        }
+        if code == 21 {
+            let ok_final = last == 3 || last == 4 || last == 5 ||
+                last == 6 || last == 7 || last == 12 ||
+                is_numeric_code(last)
+            if ok_final && !safe_producer { return "".clone() }
+            if ok_final && last == 3 { return "".clone() }
+            return unsafe_context_error(position, "unquoted meta content needs |attr (or quote the attribute)")
+        }
+        if safe_producer {
+            let transformed = last == 3 || last == 4 || last == 5 ||
+                last == 6 || last == 7 || last == 8 || last == 9 ||
+                last == 10 || last == 12 || is_numeric_code(last)
+            if !transformed {
+                return unsafe_context_error(position, "macro/captured safe markup in a meta content attribute can break out of it; use |attr on the result")
+            }
+        }
+        // Plain quoted meta content (description, og:, viewport)
+        // is allowed here; if a sensitive http-equiv appears
+        // later in the tag, the pending check at tag close
+        // rejects the forms that would be unsafe there.
+        return "".clone()
+    }
+    if code == 12 || code == 15 || code == 29 || code == 30 ||
+        code == 31 || code == 32 {
+        if is_numeric_code(last) { return "".clone() }
+        if code == 30 || code == 32 {
+            return unsafe_context_error(position, "dynamic output inside expression() or a behavior/-moz-binding declaration loads script in legacy engines; remove the declaration")
+        }
+        if code == 29 || code == 31 {
+            if (last == 10 || last == 5 || last == 12) && !has_raw {
+                return "".clone()
+            }
+            return unsafe_context_error(position, "a css url() position in a style attribute needs |cssurl for a whole url, or |urlencode/|slugify for a component")
+        }
         if code == 12 && (last == 8 || last == 9 || last == 10) && !has_raw { return "".clone() }
         if code == 15 && (last == 9 || last == 12) && !has_raw { return "".clone() }
-        if is_numeric_code(last) { return "".clone() }
         return unsafe_context_error(position, "only |css, |cssident, |cssurl, or a numeric filter may output into a style attribute")
     }
     if code == 10 || code == 11 {
@@ -4677,7 +5670,8 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
         }
         if safe_producer {
             let transformed = last == 3 || last == 4 || last == 5 || last == 6 ||
-                last == 7 || last == 8 || last == 9 || last == 12 || is_numeric_code(last)
+                last == 7 || last == 8 || last == 9 || last == 10 ||
+                last == 12 || is_numeric_code(last)
             if !transformed {
                 return unsafe_context_error(position, "macro/captured safe markup in an attribute can break out of it; use |attr on the result")
             }
@@ -4791,6 +5785,54 @@ struct LintBudget {
 // The budget is shared across every recursive walk (branches,
 // loop second iterations, fragment bodies) so deeply nested loops
 // cannot make compile-time lint exponential in the nesting depth.
+
+// Would this output form be unsafe if the meta tag it sits in
+// turns out to be a refresh/policy meta? Recorded as pending
+// until the tag closes, because content may precede http-equiv.
+fn meta_output_pending(expr: Expr, st: HtmlState) -> bool {
+    if st.tag != "meta" || st.attr != "content" { return false }
+    if st.mode != 6 && st.mode != 7 && st.mode != 8 { return false }
+    // A known non-sensitive first http-equiv settles it; a later
+    // duplicate http-equiv is ignored by the parser.
+    if tag_attr_present(st, "http-equiv") &&
+        !st.tag_dyn_attrs.contains("http-equiv") &&
+        !sensitive_http_equiv(tag_attr_value(st, "http-equiv")) {
+        return false
+    }
+    if expr_literal_text(expr) is .Some(_) { return false }
+    if expr is .Lit(_) { return false }
+    let codes = expr_filter_codes(expr)
+    let last = last_code(codes)
+    if codes_contain(codes, 1) { return true }
+    if last == 4 || last == 12 || is_numeric_code(last) { return false }
+    if last == 5 && proven_url_component(st) { return false }
+    true
+}
+
+fn apply_meta_pending(expr: Expr, input: HtmlState) -> HtmlState {
+    let updated = Vec.new<HtmlState>()
+    for one in states_of(input) {
+        let st = one.clone()
+        if meta_output_pending(expr, st) { st.meta_pending = 1 }
+        updated.push(st)
+    }
+    merge_states(updated)
+}
+
+// Drain a meta violation recorded at tag close, if any possible
+// state carries one.
+fn take_meta_violation(input: HtmlState) -> (HtmlState, bool) {
+    let found = false
+    let updated = Vec.new<HtmlState>()
+    for one in states_of(input) {
+        let st = one.clone()
+        if st.meta_violation == 1 { found = true }
+        st.meta_violation = 0
+        updated.push(st)
+    }
+    (merge_states(updated), found)
+}
+
 fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget: LintBudget) -> (Vec<Node>, HtmlState, Vec<str>, str) {
     if budget.remaining < nodes.len() + 1 {
         budget.remaining = 0
@@ -4811,7 +5853,8 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             .Output(expr, _) => {
                 let classified = html_context(state)
                 let err = lint_output(expr, state, names)
-                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                first_error = prefer_lint_error(first_error, err)
+                state = apply_meta_pending(expr, state)
                 state = html_after_output(state)
                 out.push(.Output(expr.clone(), classified.0))
             },
@@ -4827,7 +5870,7 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                 for br in branches {
                     if br.1 { has_else = true }
                     let walked = lint_nodes(br.2, state, names, mut budget)
-                    if first_error.is_empty() { first_error = walked.3 }
+                    first_error = prefer_lint_error(first_error, walked.3)
                     ends.push(walked.1.clone())
                     merged_names = union_names(merged_names, walked.2)
                     new_branches.push((br.0.clone(), br.1, walked.0))
@@ -4853,7 +5896,7 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                     }
                 }
                 let walked = lint_nodes(body, state, inner_names, mut budget)
-                if first_error.is_empty() { first_error = walked.3 }
+                first_error = prefer_lint_error(first_error, walked.3)
                 let seed = Vec.new<HtmlState>()
                 seed.push(state.clone())
                 seed.push(walked.1.clone())
@@ -4867,7 +5910,7 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                     walked2_state = again.1.clone()
                 }
                 let walked_else = lint_nodes(else_body, state, inner_names, mut budget)
-                if first_error.is_empty() { first_error = walked_else.3 }
+                first_error = prefer_lint_error(first_error, walked_else.3)
                 let ends = Vec.new<HtmlState>()
                 ends.push(walked.1.clone())
                 ends.push(walked2_state.clone())
@@ -4882,14 +5925,25 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             },
             .Include(exprs, ignore_missing, with_context) => {
                 let err = lint_producer("include", state)
-                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                first_error = prefer_lint_error(first_error, err)
                 out.push(.Include(exprs.clone(), ignore_missing, with_context))
             },
             .Block(name, body, required) => {
                 let err = lint_producer("block", state)
-                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                first_error = prefer_lint_error(first_error, err)
                 let walked = lint_nodes(body, state, names, mut budget)
-                if first_error.is_empty() { first_error = walked.3 }
+                first_error = prefer_lint_error(first_error, walked.3)
+                // The block body (or an override of it) is emitted
+                // in place, so the context it leaves behind is a
+                // possible context for what follows: merge the
+                // entry and end states instead of dropping the end
+                // state and classifying later output from before
+                // the block.
+                let ends = Vec.new<HtmlState>()
+                ends.push(state.clone())
+                ends.push(walked.1.clone())
+                state = merge_states(ends)
+                names = union_names(names, walked.2)
                 out.push(.Block(name.clone(), walked.0, required))
             },
             .Set(name, expr) => {
@@ -4902,12 +5956,13 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             },
             .SetBlock(name, filters, body) => {
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
-                if first_error.is_empty() { first_error = walked.3 }
+                first_error = prefer_lint_error(first_error, walked.3)
                 let codes = Vec.new<u64>()
                 for f in filters { codes.push(filter_code(f)) }
                 let plain_final = !codes.is_empty() &&
                     (last_code(codes) == 4 || last_code(codes) == 5 || last_code(codes) == 6 ||
-                     last_code(codes) == 7 || last_code(codes) == 8 || last_code(codes) == 12 ||
+                     last_code(codes) == 7 || last_code(codes) == 8 || last_code(codes) == 9 ||
+                     last_code(codes) == 10 || last_code(codes) == 12 ||
                      is_numeric_code(last_code(codes)))
                 if plain_final {
                     names = without_name(names, name)
@@ -4918,7 +5973,7 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             },
             .MacroDef(name, params, body) => {
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
-                if first_error.is_empty() { first_error = walked.3 }
+                first_error = prefer_lint_error(first_error, walked.3)
                 out.push(.MacroDef(name.clone(), params.clone(), walked.0))
             },
             .FromImport(tpl, imports, with_context) => {
@@ -4929,9 +5984,9 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             },
             .CallBlock(expr, caller_params, body) => {
                 let err = lint_producer("call block", state)
-                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                first_error = prefer_lint_error(first_error, err)
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
-                if first_error.is_empty() { first_error = walked.3 }
+                first_error = prefer_lint_error(first_error, walked.3)
                 out.push(.CallBlock(expr.clone(), caller_params.clone(), walked.0))
             },
             .With(assignments, body) => {
@@ -4944,17 +5999,24 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                     }
                 }
                 let walked = lint_nodes(body, state, inner_names, mut budget)
-                if first_error.is_empty() { first_error = walked.3 }
+                first_error = prefer_lint_error(first_error, walked.3)
                 state = walked.1
                 out.push(.With(assignments.clone(), walked.0))
             },
             .FilterBlock(filters, body) => {
                 let err = lint_producer("filter block", state)
-                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                first_error = prefer_lint_error(first_error, err)
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
-                if first_error.is_empty() { first_error = walked.3 }
+                first_error = prefer_lint_error(first_error, walked.3)
                 out.push(.FilterBlock(filters.clone(), walked.0))
             },
+        }
+        let drained = take_meta_violation(state)
+        state = drained.0
+        if drained.1 {
+            first_error = prefer_lint_error(first_error,
+                unsafe_context_error("meta content attribute",
+                    "meta refresh/policy content is a url/policy position: use |url for a refresh target, or a component filter after a literal path/query prefix"))
         }
     }
     (out.clone(), state.clone(), names.clone(), first_error.clone())
@@ -5486,7 +6548,8 @@ fn find_for_in(rest: str) -> Option<u64> {
     let i: u64 = 0
     loop {
         if i + 4 > rest.len() { break }
-        if rest[i..i + 4] == " in " {
+        if rest.byte(i) == 32 && rest.byte(i + 1) == 105 &&
+            rest.byte(i + 2) == 110 && rest.byte(i + 3) == 32 {
             return .Some(i)
         }
         i = i + 1
@@ -5809,7 +6872,7 @@ fn render_compiled(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, c
     }
     if env.depth > 64 { return .Err("template recursion too deep".clone()) }
     if !c.error.is_empty() { return .Err(c.error.clone()) }
-    if lint_enabled(e) && !c.lint_error.is_empty() { return .Err(c.lint_error.clone()) }
+    if lint_enforced(e, c.lint_error) { return .Err(c.lint_error.clone()) }
     if env.strict && c.child_stray {
         return .Err("child template content outside blocks is not allowed in strict mode".clone())
     }
