@@ -1848,7 +1848,7 @@ test "audit css_escape leading digit is hex" {
     let c = xss_ctx()
     assert ok(render("{{ \"0abc\" | css }}", c)) == "\\30 abc"
     assert ok(render("{{ \"9\" | cssident }}", c)) == "\\39 "
-    assert ok(render("{{ \"-0a\" | css }}", c)) == "-0a"
+    assert ok(render("{{ \"-0a\" | css }}", c)) == "\\2d 0a"
 }
 
 test "audit i64 float comparison is exact" {
@@ -1876,4 +1876,629 @@ test "audit truncate first last downgrade safe" {
     assert ok(render("{{ lt | escape | first }}", c)) == "&amp;"
     assert ok(render("{% macro m() %}<b>halo dunia yang panjang</b>{% endmacro %}{{ m() | first }}", c)) == "&lt;"
     assert ok(render("{% macro m() %}<b>halo</b>{% endmacro %}{{ m() | last }}", c)) == "&gt;"
+}
+
+// ---- wave23: masking, producer/fragment floor, whole-url ----
+// Negative tests for the differential findings: tier-A masked by
+// an earlier tier-B, raw producers in non-text slots, fragments
+// leaving a context open, imported-macro lint laundering, and
+// per-fragment url assembly. Each must fail on the parent code.
+
+test "merged_comment_meta_equiv_tier_a_wins_default" {
+    let c = ctx()
+    c.insert("a", boolean(false))
+    c.insert("x", text("refresh"))
+    assert render("{% if a %}<!-- {% else %}<meta http-equiv=\"{% endif %}{{ x }}\" content=\"0;url=https://evil.example\"> -->", c) is .Err(_)
+    assert render("{% if a %}<a href=\"{% else %}<div {% endif %}{{ x | raw }}\">y</a>", c) is .Err(_)
+    assert render("{% if a %}<div {% else %}<a href=\"{% endif %}{{ x | raw }}\">y</a>", c) is .Err(_)
+}
+
+test "merged_href_attr_name_producer_tier_a_wins_default" {
+    let e = Engine.new()
+    e.add("p", "{{ x }}")
+    let c = ctx()
+    c.insert("a", boolean(false))
+    c.insert("x", text("onmouseover=alert(1)"))
+    assert e.render_str("{% if a %}<a href=\"{% else %}<div {% endif %}{% include \"p\" %}\">y</a>", c) is .Err(_)
+}
+
+test "loop_second_iteration_tier_a_not_masked_by_tier_b" {
+    let c = ctx()
+    let xs = Vec.new<Value>()
+    xs.push(text("one"))
+    xs.push(text("two"))
+    c.insert("xs", list(xs))
+    c.insert("x", text("onmouseover=alert(1)"))
+    c.insert("u", text("https://example.com"))
+    assert render("{% for i in xs %}{{ x | raw }}<a href=\"{{ u }}\">y</a><div {% endfor %}", c) is .Err(_)
+}
+
+test "producer_include_in_script_default_not_raw" {
+    let e = Engine.new()
+    e.add("part", "{{ payload }}")
+    let c = ctx()
+    c.insert("payload", text("alert(1)"))
+    assert ok(e.render_str("<script>{% include \"part\" %}</script>", c)) ==
+        "<script>\"alert(1)\"</script>"
+    // Event-handler slots stay tier-A fail-closed for producers.
+    assert e.render_str("<button onclick=\"{% include \"part\" %}\">y</button>", c) is .Err(_)
+}
+
+test "producer_block_override_in_url_attr_default_not_raw" {
+    let e = Engine.new()
+    e.add("base", "<a href=\"{% block u %}/home{% endblock %}\">x</a>")
+    e.add("page", "{% extends \"base\" %}{% block u %}{{ u }}{% endblock %}")
+    let c = ctx()
+    c.insert("u", text("javascript:alert(1)"))
+    assert ok(e.render("page", c)) == "<a href=\"#\">x</a>"
+    assert ok(e.render("base", c)) == "<a href=\"/home\">x</a>"
+}
+
+test "producer_callblock_in_srcdoc_default_not_raw" {
+    let c = ctx()
+    let src = "{% macro wrap() %}{{ caller() }}{% endmacro %}<iframe srcdoc=\"{% call wrap() %}<b>x</b>{% endcall %}\"></iframe>"
+    assert ok(render(src, c)) ==
+        "<iframe srcdoc=\"&lt;b&gt;x&lt;/b&gt;\"></iframe>"
+}
+
+test "macro_leaves_script_context_following_output_rejected" {
+    let c = ctx()
+    c.insert("x", text("alert(1)"))
+    let src = "{% macro m() %}<script>var v={% endmacro %}{{ m() }}{{ x }};</script>"
+    assert render(src, c) is .Err(_)
+    assert render_strict(src, c) is .Err(_)
+    let off = Engine.new_with(EngineOptions.default().with_context_lint(LintMode.Off))
+    assert ok(off.render_str(src, c)) == "<script>var v=alert(1);</script>"
+}
+
+test "child_block_override_leaves_href_context_following_output_rejected" {
+    let e = Engine.new()
+    e.add("base", "<a href=\"{% block u %}/home{% endblock %}\">{{ x }}</a>")
+    e.add("page", "{% extends \"base\" %}{% block u %}<a href=\"{% endblock %}")
+    let c = ctx()
+    c.insert("x", text("javascript:alert(1)"))
+    assert e.render("page", c) is .Err(_)
+}
+
+test "include_leaves_event_handler_context_following_output_rejected" {
+    let e = Engine.new()
+    e.add("part", "<button onclick=\"")
+    let c = ctx()
+    c.insert("x", text("alert(1)"))
+    assert e.render_str("{% include \"part\" %}{{ x }}\">y</button>", c) is .Err(_)
+}
+
+test "capture_leaves_meta_equiv_context_following_output_rejected" {
+    let c = ctx()
+    c.insert("x", text("refresh"))
+    assert render("{% set cap %}<meta http-equiv=\"{% endset %}{{ cap }}{{ x }}\" content=\"0;url=https://evil.example\">", c) is .Err(_)
+}
+
+test "imported_macro_event_handler_tier_a_default_rejected" {
+    let e = Engine.new()
+    e.add("macros", "{% macro m() %}<button onclick=\"{{ x }}\">y</button>{% endmacro %}")
+    let c = ctx()
+    c.insert("x", text("alert(1)"))
+    assert e.render_str("{% from \"macros\" import m %}{{ m() }}", c) is .Err(_)
+    let strict = Engine.new_strict()
+    strict.add("macros", "{% macro m() %}<script>{{ x }}</script>{% endmacro %}")
+    assert strict.render_str("{% from \"macros\" import m %}{{ m() }}", c) is .Err(_)
+}
+
+test "url_filter_literal_colon_suffix_not_javascript" {
+    let c = ctx()
+    c.insert("x", text("javascript"))
+    assert render_strict("<a href=\"{{ x | url }}:alert(1)\">y</a>", c) is .Err(_)
+    assert ok(render("<a href=\"{{ x | url }}:alert(1)\">y</a>", c)) ==
+        "<a href=\"javascript%3A:alert(1)\">y</a>"
+    assert ok(render("<a href=\"{{ x }}:alert(1)\">y</a>", c)) ==
+        "<a href=\"javascript%3A:alert(1)\">y</a>"
+    assert ok(render("<a href=\"{{ x }}&#58;alert(1)\">y</a>", c)) ==
+        "<a href=\"javascript%3A&#58;alert(1)\">y</a>"
+}
+
+test "url_filter_slash_prefix_not_protocol_relative" {
+    let c = ctx()
+    c.insert("x", text("/evil.example"))
+    assert render_strict("<a href=\"/{{ x | url }}\">y</a>", c) is .Err(_)
+    assert ok(render("<a href=\"/{{ x | url }}\">y</a>", c)) ==
+        "<a href=\"/%2Fevil.example\">y</a>"
+    assert ok(render("<a href=\"/{{ x }}\">y</a>", c)) ==
+        "<a href=\"/%2Fevil.example\">y</a>"
+}
+
+test "two_url_outputs_not_protocol_relative" {
+    let c = ctx()
+    c.insert("a", text("/"))
+    c.insert("b", text("/evil.example"))
+    assert render_strict("<a href=\"{{ a | url }}{{ b | url }}\">y</a>", c) is .Err(_)
+    assert ok(render("<a href=\"{{ a | url }}{{ b | url }}\">y</a>", c)) ==
+        "<a href=\"%2F%2Fevil.example\">y</a>"
+}
+
+test "slugify_literal_colon_suffix_not_javascript" {
+    let c = ctx()
+    c.insert("x", text("javascript"))
+    assert render_strict("<a href=\"{{ x | slugify }}:alert(1)\">y</a>", c) is .Err(_)
+    assert ok(render("<a href=\"{{ x | slugify }}:alert(1)\">y</a>", c)) ==
+        "<a href=\"javascript%3A:alert(1)\">y</a>"
+    assert ok(render_strict("<a href=\"/u/{{ x | slugify }}/edit\">y</a>", c)) ==
+        "<a href=\"/u/javascript/edit\">y</a>"
+}
+
+test "meta_refresh_url_filter_colon_suffix_not_assembled" {
+    let c = ctx()
+    c.insert("x", text("javascript"))
+    assert render_strict("<meta http-equiv=\"refresh\" content=\"0;url={{ x | url }}:alert(1)\">", c) is .Err(_)
+    assert ok(render("<meta http-equiv=\"refresh\" content=\"0;url={{ x | url }}:alert(1)\">", c)) ==
+        "<meta http-equiv=\"refresh\" content=\"0;url=javascript%3A:alert(1)\">"
+}
+
+test "cssurl_literal_colon_suffix_not_data_scheme" {
+    let c = ctx()
+    c.insert("x", text("data"))
+    assert render_strict("<style>.a{background:url({{ x | cssurl }}:text/html)}</style>", c) is .Err(_)
+    assert ok(render("<style>.a{background:url({{ x | cssurl }}:text/html)}</style>", c)) ==
+        "<style>.a{background:url(data%3A:text/html)}</style>"
+}
+
+test "url_whole_value_and_component_still_render" {
+    let c = ctx()
+    c.insert("x", text("https://example.com/a?b=1"))
+    c.insert("name", text("Ana"))
+    assert ok(render_strict("<a href=\"{{ x | url }}\">y</a>", c)) ==
+        "<a href=\"https://example.com/a?b=1\">y</a>"
+    assert ok(render("<a href=\"/users/{{ name }}/edit\">y</a>", c)) ==
+        "<a href=\"/users/Ana/edit\">y</a>"
+}
+
+// ---- wave23 residual GG20-04/05/07/08/09/10 ----
+// Negative tests for the CSS sub-context desync, meta entity /
+// refresh grammar, state_key collision, css_value_safe
+// image-set, i64 overflow/exactness, and UTF-8 visible-text
+// findings. Each was confirmed by probe on the parent code.
+
+test "css_url_entity_paren_in_style_attr_strict_rejected" {
+    let c = ctx()
+    c.insert("x", text("https://evil.example/track"))
+    // The HTML parser decodes &#40; / &lpar; before CSS sees
+    // the style attribute, so this is a url() position.
+    assert render_strict("<div style=\"background:url&#40;{{ x | css }})\">y</div>", c) is .Err(_)
+    assert render_strict("<div style=\"background:url&lpar;{{ x | css }})\">y</div>", c) is .Err(_)
+    assert render_strict("<div style=\"background:&#117;rl({{ x | css }})\">y</div>", c) is .Err(_)
+    assert ok(render_strict("<div style=\"background:url&#40;{{ x | cssurl }})\">y</div>", c)).contains("evil")
+}
+
+test "css_url_escape_ident_strict_rejected" {
+    let c = ctx()
+    c.insert("x", text("https://evil.example/track"))
+    // \75 is "u": the CSS parser reads a url() function token.
+    assert render_strict("<style>.a{background:\\75rl({{ x | css }})}</style>", c) is .Err(_)
+    assert render_strict("<style>.a{background:ur\\6c({{ x | css }})}</style>", c) is .Err(_)
+    assert render_strict("<div style=\"background:\\75rl({{ x | css }})\">y</div>", c) is .Err(_)
+}
+
+test "css_import_escape_ident_strict_rejected" {
+    let c = ctx()
+    c.insert("x", text("https://evil.example/track"))
+    assert render_strict("<style>@\\69mport \"{{ x | css }}\";</style>", c) is .Err(_)
+    assert render_strict("<style><!-- @import \"{{ x | css }}\"; --></style>", c) is .Err(_)
+}
+
+test "css_behavior_after_comment_strict_rejected" {
+    let c = ctx()
+    c.insert("x", text("https://evil.example/track"))
+    assert render_strict("<style>.a{/*c*/behavior:url({{ x | cssurl }})}</style>", c) is .Err(_)
+    assert render_strict("<style>.a{/*c*/-moz-binding:url({{ x | cssurl }})}</style>", c) is .Err(_)
+    assert render_strict("<style>.a{\\62 ehavior:url({{ x | cssurl }})}</style>", c) is .Err(_)
+    assert ok(render("<style>.a{/*c*/behavior:url({{ x }})}</style>", c)).contains("\\23")
+}
+
+test "css_expression_tail_truncation_compat_not_raw" {
+    let c = ctx()
+    c.insert("x", text("alert(1)"))
+    let pad = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 600 { break }
+        pad.push("a")
+        i = i + 1
+    }
+    let out = ok(render("<style>.a{width:expression(${pad}{{ x }})}</style>", c))
+    assert !out.contains("alert(1)")
+    assert out.contains("\\23")
+    assert render_strict("<style>.a{width:expression(${pad}{{ x | css }})}</style>", c) is .Err(_)
+}
+
+test "css_url_long_string_tail_truncation_compat_not_raw" {
+    let c = ctx()
+    c.insert("x", text("alert(1)"))
+    let pad = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 600 { break }
+        pad.push("a")
+        i = i + 1
+    }
+    let out = ok(render("<style>.a{background:url(\"${pad}{{ x }})}</style>", c))
+    assert !out.contains("alert(1)")
+    assert render_strict("<style>.a{background:url(\"${pad}{{ x | css }}\")}</style>", c) is .Err(_)
+    // A long behavior value keeps its danger context too.
+    let c2 = ctx()
+    c2.insert("u", text("https://evil.example/track"))
+    assert render_strict("<style>.a{behavior:${pad}{{ u | cssurl }}}</style>", c2) is .Err(_)
+}
+
+test "css_url_in_string_or_comment_not_url_context" {
+    let c = ctx()
+    c.insert("x", text("red"))
+    // url( inside a string or comment is not a url position;
+    // the following declaration value keeps its own context.
+    assert ok(render_strict("<style>.a{content:\"url(\";color:{{ x | css }}}</style>", c)) ==
+        "<style>.a{content:\"url(\";color:red}</style>"
+    assert ok(render_strict("<style>/* url( */ .a{color:{{ x | css }}}</style>", c)) ==
+        "<style>/* url( */ .a{color:red}</style>"
+}
+
+test "meta_csp_long_numeric_entity_equiv_strict_rejected" {
+    let c = ctx()
+    c.insert("x", text("default-src 'none'"))
+    assert render_strict("<meta http-equiv=\"content-security-polic&#0000000121;\" content=\"{{ x }}\">", c) is .Err(_)
+    assert render_strict("<meta http-equiv=\"content-security-polic&#x00000079;\" content=\"{{ x }}\">", c) is .Err(_)
+    assert render_strict("<meta http-equiv=\"refres&#0000000104;\" content=\"{{ x }}\">", c) is .Err(_)
+    // An unknown named reference in the keyword fails closed.
+    assert render_strict("<meta http-equiv=\"content-security-polic&yopf;\" content=\"{{ x }}\">", c) is .Err(_)
+}
+
+test "meta_referrer_long_numeric_entity_name_strict_rejected" {
+    let c = ctx()
+    c.insert("x", text("no-referrer"))
+    assert render_strict("<meta name=\"&#0000000114;eferrer\" content=\"{{ x }}\">", c) is .Err(_)
+    assert ok(render_strict("<meta name=\"description\" content=\"{{ x }}\">", c)) ==
+        "<meta name=\"description\" content=\"no-referrer\">"
+}
+
+test "meta_refresh_comma_protocol_relative_compat_neutralized" {
+    let c = ctx()
+    c.insert("x", text("0,//evil.example"))
+    let out = ok(render("<meta http-equiv=\"refresh\" content=\"{{ x }}\">", c))
+    assert !out.contains("//evil.example")
+    assert out.contains("#")
+    c.insert("x", text("0.5,url=//evil.example"))
+    assert !ok(render("<meta http-equiv=\"refresh\" content=\"{{ x }}\">", c)).contains("//evil.example")
+}
+
+test "meta_refresh_space_protocol_relative_compat_neutralized" {
+    let c = ctx()
+    c.insert("x", text("0 //evil.example"))
+    let out = ok(render("<meta http-equiv=\"refresh\" content=\"{{ x }}\">", c))
+    assert !out.contains("//evil.example")
+    assert out.contains("#")
+    // Ordinary description text with a leading number is kept.
+    c.insert("x", text("5 tips for a better page"))
+    assert ok(render("<meta name=\"description\" content=\"{{ x }}\">", c)) ==
+        "<meta name=\"description\" content=\"5 tips for a better page\">"
+}
+
+test "meta_refresh_leading_c0_target_compat_neutralized" {
+    let c = ctx()
+    c.insert("x", text("0;url=\u{1}//evil.example"))
+    let out = ok(render("<meta http-equiv=\"refresh\" content=\"{{ x }}\">", c))
+    assert !out.contains("//evil.example")
+    assert out.contains("#")
+    c.insert("x", text("\u{1}//evil.example"))
+    assert !ok(render("<meta http-equiv=\"refresh\" content=\"{{ x }}\">", c)).contains("//evil.example")
+}
+
+test "state_key_tag_attrs_comma_collision_meta_refresh" {
+    let c = ctx()
+    c.insert("a", boolean(false))
+    c.insert("x", text("0;url=https://evil.example"))
+    // One attribute "a=refresh,http-equiv=refresh" must not
+    // dedup away the two-attribute refresh state.
+    assert render_strict("{% if a %}<meta a=\"refresh,http-equiv=refresh\" content=\"{% else %}<meta a=\"refresh\" http-equiv=\"refresh\" content=\"{% endif %}{{ x }}\">", c) is .Err(_)
+}
+
+test "state_key_css_tail_delimiter_collision" {
+    // Length-prefixed fields: a delimiter inside a field value
+    // cannot forge another state's key.
+    let a = html_fresh()
+    a.value_prefix = "p".clone()
+    a.css_tail = "b|c".clone()
+    let b = html_fresh()
+    b.value_prefix = "p|0|0|0||0||0|0|0|0|0|||0|0|b".clone()
+    b.css_tail = "c".clone()
+    assert state_key(a) != state_key(b)
+    let c1 = html_fresh()
+    c1.tag_attrs.push("a=1,b=2".clone())
+    let c2 = html_fresh()
+    c2.tag_attrs.push("a=1".clone())
+    c2.tag_attrs.push("b=2".clone())
+    assert state_key(c1) != state_key(c2)
+}
+
+test "state_key_foreign_stack_comma_collision" {
+    let c = ctx()
+    c.insert("a", boolean(false))
+    c.insert("x", text("red"))
+    // <x,foreign:style> is one foreign element; <x><style> is a
+    // foreign style element. Their stack keys must not collide
+    // and drop the style state.
+    assert render_strict("{% if a %}<svg><x,foreign:style>{% else %}<svg><x><style>{% endif %}{{ x }}", c) is .Err(_)
+}
+
+test "compat_style_attr_image_set_string_not_inert" {
+    let c = ctx()
+    c.insert("x", text("background-image:image-set(\"https://evil.example/track\")"))
+    let out = ok(render("<div style=\"{{ x }}\">y</div>", c))
+    assert !out.contains("image-set(")
+    assert !out.contains("https://")
+    c.insert("x", text("background-image:cross-fade(\"https://evil.example/track\")"))
+    assert !ok(render("<div style=\"{{ x }}\">y</div>", c)).contains("https://")
+    c.insert("x", text("cursor:image(\"https://evil.example/track\")"))
+    assert !ok(render("<div style=\"{{ x }}\">y</div>", c)).contains("https://")
+}
+
+test "compat_style_element_property_injection_image_set" {
+    let c = ctx()
+    c.insert("x", text("background-image:image-set(\"https://evil.example/track\")"))
+    let out = ok(render("<style>.a{ {{ x }} }</style>", c))
+    assert !out.contains("image-set(")
+    assert !out.contains("https://")
+    c.insert("x", text("red !important"))
+    assert !ok(render("<div style=\"color:{{ x }}\">y</div>", c)).contains("!important")
+}
+
+test "compat_style_selector_injection_not_inert" {
+    let c = ctx()
+    c.insert("x", text(".a:hover"))
+    let out = ok(render("<style>{{ x }}{color:red}</style>", c))
+    assert !out.contains(".a:hover")
+    c.insert("x", text("div"))
+    assert !ok(render("<style>{{ x }}{color:red}</style>", c)).contains("<style>div{")
+    // Nested selector / declaration-start positions too.
+    c.insert("x", text("div"))
+    assert !ok(render("<style>.a{ {{ x }} {color:red} }</style>", c)).contains("div {")
+    assert ok(render("<style>.a{color:{{ x }}}</style>", c)) ==
+        "<style>.a{color:div}</style>"
+    // An explicit cssident in selector position still renders.
+    c.insert("x", text("card"))
+    assert ok(render_strict("<style>.{{ x | cssident }}{color:red}</style>", c)) ==
+        "<style>.card{color:red}</style>"
+}
+
+test "compat_style_inert_values_still_pass" {
+    let c = ctx()
+    c.insert("x", text("rgb(1, 2, 3)"))
+    assert ok(render("<div style=\"color:{{ x }}\">y</div>", c)) ==
+        "<div style=\"color:rgb(1, 2, 3)\">y</div>"
+    c.insert("x", text("'Helvetica Neue', sans-serif"))
+    assert ok(render("<div style=\"font-family:{{ x }}\">y</div>", c)) ==
+        "<div style=\"font-family:&#39;Helvetica Neue&#39;, sans-serif\">y</div>"
+    c.insert("x", text("#0af"))
+    assert ok(render("<div style=\"color:{{ x }}\">y</div>", c)) ==
+        "<div style=\"color:#0af\">y</div>"
+    c.insert("x", text("calc(100% - 10px)"))
+    assert ok(render("<div style=\"width:{{ x }}\">y</div>", c)) ==
+        "<div style=\"width:calc(100% - 10px)\">y</div>"
+    c.insert("x", text("var(--brand)"))
+    assert ok(render("<div style=\"color:{{ x }}\">y</div>", c)) ==
+        "<div style=\"color:var(--brand)\">y</div>"
+    c.insert("x", text("linear-gradient(red, blue)"))
+    assert ok(render("<div style=\"background:{{ x }}\">y</div>", c)) ==
+        "<div style=\"background:linear-gradient(red, blue)\">y</div>"
+    c.insert("x", text("Arial, sans-serif"))
+    assert ok(render("<style>.a{font-family:{{ x }}}</style>", c)) ==
+        "<style>.a{font-family:Arial, sans-serif}</style>"
+}
+
+test "i64_int_filter_exact_above_2pow53" {
+    let c = ctx()
+    c.insert("big", int(9007199254740993))
+    assert ok(render("{{ big | int }}", c)) == "9007199254740993"
+    c.insert("s", text("9007199254740993"))
+    assert ok(render("{{ s | int }}", c)) == "9007199254740993"
+    c.insert("s", text("99999999999999999999"))
+    assert render("{{ s | int }}", c) is .Err(_)
+}
+
+test "i64_floor_div_exact_above_2pow53" {
+    let c = ctx()
+    c.insert("big", int(9007199254740993))
+    c.insert("min", int(-9223372036854775807 - 1))
+    c.insert("neg1", int(-1))
+    assert ok(render("{{ big // 1 }}", c)) == "9007199254740993"
+    assert ok(render("{{ -7 // 2 }} {{ 7 // -2 }} {{ -7 // -2 }}", c)) == "-4 -4 3"
+    assert render("{{ min // neg1 }}", c) is .Err(_)
+}
+
+test "i64_pow_one_exact_above_2pow53" {
+    let c = ctx()
+    c.insert("big", int(9007199254740993))
+    assert ok(render("{{ big ** 1 }} {{ big ** 0 }} {{ 2 ** 10 }}", c)) ==
+        "9007199254740993 1 1024"
+}
+
+test "i64_add_overflow_is_error_not_wrap_or_panic" {
+    let c = ctx()
+    c.insert("max", int(9223372036854775807))
+    c.insert("min", int(-9223372036854775807 - 1))
+    assert render("{{ max + 1 }}", c) is .Err(_)
+    assert render("{{ min - 1 }}", c) is .Err(_)
+    assert render("{{ max * 2 }}", c) is .Err(_)
+    assert render("{{ max ** 2 }}", c) is .Err(_)
+    assert render("{{ 0 - min }}", c) is .Err(_)
+    assert ok(render("{{ max + 0 }} {{ min + 1 }}", c)) ==
+        "9223372036854775807 -9223372036854775807"
+}
+
+test "i64_min_mod_neg_one_is_zero_not_trap" {
+    let c = ctx()
+    c.insert("min", int(-9223372036854775807 - 1))
+    c.insert("neg1", int(-1))
+    assert ok(render("{{ min % neg1 }} {{ -7 % 2 }}", c)) == "0 -1"
+}
+
+test "i64_sum_overflow_is_error" {
+    let c = ctx()
+    c.insert("max", int(9223372036854775807))
+    c.insert("one", int(1))
+    assert render("{{ [max, one] | sum }}", c) is .Err(_)
+    assert ok(render("{{ [max, 0] | sum }}", c)) == "9223372036854775807"
+}
+
+test "i64_abs_min_is_error" {
+    let c = ctx()
+    c.insert("min", int(-9223372036854775807 - 1))
+    assert render("{{ min | abs }}", c) is .Err(_)
+    assert ok(render("{{ -5 | abs }}", c)) == "5"
+}
+
+test "safe_truncate_surrogate_entity_visible_text" {
+    let c = ctx()
+    c.insert("s", safe("&#xD800;hello world this is long"))
+    // A surrogate reference is U+FFFD to the HTML parser, and
+    // the visible text is truncated on that basis.
+    assert ok(render("{{ s | truncate(8) }}", c)) == "\u{fffd}hell..."
+    c.insert("s", safe("&#128;hello world this is long"))
+    assert ok(render("{{ s | truncate(8) }}", c)) == "\u{20ac}hell..."
+}
+
+test "safe_capitalize_named_entity_visible_text" {
+    let c = ctx()
+    c.insert("s", safe("&Tab;hello world"))
+    assert ok(render("{{ s | capitalize }}", c)) == "\thello world"
+    c.insert("s", safe("a&colon;b rest of the text here"))
+    assert ok(render("{{ s | truncate(12) }}", c)) == "a:b..."
+}
+
+test "first_last_grapheme_cluster_not_split" {
+    let c = ctx()
+    c.insert("s", text("e\u{301}clair"))
+    assert ok(render("{{ s | first }}", c)) == "e\u{301}"
+    c.insert("s", text("cafe\u{301}"))
+    assert ok(render("{{ s | last }}", c)) == "e\u{301}"
+    c.insert("s", text("\u{1f1ee}\u{1f1e9}flag"))
+    assert ok(render("{{ s | first }}", c)) == "\u{1f1ee}\u{1f1e9}"
+    c.insert("s", text("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}family"))
+    assert ok(render("{{ s | first }}", c)) == "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    c.insert("s", text("\u{1f44d}\u{1f3fd}ok"))
+    assert ok(render("{{ s | first }} {{ s | list | length }}", c)) ==
+        "\u{1f44d}\u{1f3fd} 3"
+    c.insert("s", text("ab\u{1f1ee}\u{1f1e9}"))
+    assert ok(render("{{ s | reverse }}", c)) == "\u{1f1ee}\u{1f1e9}ba"
+}
+
+test "cssident_leading_hyphen_digit_escaped" {
+    let c = ctx()
+    assert ok(render("{{ \"-0a\" | cssident }}", c)) == "\\2d 0a"
+    assert ok(render("{{ \"-\" | cssident }}", c)) == "\\2d "
+    assert ok(render("{{ \"-a\" | cssident }} {{ \"--x\" | cssident }}", c)) == "-a --x"
+}
+
+test "add_checked_tier_a_keeps_previous_template" {
+    let e = Engine.new()
+    let c = ctx()
+    c.insert("x", text("Ana"))
+    assert e.add_checked("p", "hello {{ x }}") is .Ok(_)
+    assert e.add_checked("p", "<button onclick=\"{{ x }}\">y</button>") is .Err(_)
+    assert ok(e.render("p", c)) == "hello Ana"
+}
+
+// ---- url assembly validator-vs-consumer differential ----
+// The assembly guard must read literal neighbours the way the
+// HTML/URL/CSS/refresh parsers do: character references in an
+// attribute, tab/LF/CR stripping, scheme completion, and the
+// quoted meta-refresh / css url() forms. Each negative case
+// rendered the assembled javascript:/protocol-relative form
+// on the parent code.
+
+test "url_assembly_entity_tab_and_scheme_completion_suffix" {
+    let c = ctx()
+    c.insert("x", text("javascript"))
+    assert ok(render("<a href=\"{{ x }}&Tab;:alert(1)\">y</a>", c)) ==
+        "<a href=\"javascript%3A&Tab;:alert(1)\">y</a>"
+    assert ok(render("<a href=\"{{ x }}&NewLine;:alert(1)\">y</a>", c)) ==
+        "<a href=\"javascript%3A&NewLine;:alert(1)\">y</a>"
+    assert ok(render("<a href=\"{{ x }}&#58alert(1)\">y</a>", c)) ==
+        "<a href=\"javascript%3A&#58alert(1)\">y</a>"
+    c.insert("x", text("/"))
+    assert ok(render("<a href=\"{{ x }}&sol;evil.example\">y</a>", c)) ==
+        "<a href=\"%2F&sol;evil.example\">y</a>"
+    assert ok(render("<a href=\"{{ x }}&bsol;evil.example\">y</a>", c)) ==
+        "<a href=\"%2F&bsol;evil.example\">y</a>"
+    c.insert("x", text("javascrip"))
+    assert ok(render("<a href=\"{{ x }}t:alert(1)\">y</a>", c)) ==
+        "<a href=\"javascrip%3At:alert(1)\">y</a>"
+    assert ok(render("<a href=\"{{ x }}&#116;:alert(1)\">y</a>", c)) ==
+        "<a href=\"javascrip%3A&#116;:alert(1)\">y</a>"
+    assert render_strict("<a href=\"{{ x | slugify }}t:alert(1)\">y</a>", c) is .Err(_)
+    c.insert("x", text("data"))
+    assert ok(render("<style>.a{background:url({{ x }}\\:text/html)}</style>", c)) ==
+        "<style>.a{background:url(data%3A\\:text/html)}</style>"
+    assert ok(render("<div style=\"background:url({{ x }}&#58;text/html)\"></div>", c)) ==
+        "<div style=\"background:url(data%3A&#58;text/html)\"></div>"
+}
+
+test "url_assembly_entity_and_ws_slash_prefix" {
+    let c = ctx()
+    c.insert("x", text("/evil.example"))
+    assert ok(render("<a href=\"&#47;{{ x }}\">y</a>", c)) ==
+        "<a href=\"&#47;%2Fevil.example\">y</a>"
+    assert ok(render("<a href=\"&sol;{{ x }}\">y</a>", c)) ==
+        "<a href=\"&sol;%2Fevil.example\">y</a>"
+    assert ok(render("<a href=\" /{{ x }}\">y</a>", c)) ==
+        "<a href=\" /%2Fevil.example\">y</a>"
+    assert ok(render("<a href=\"\t/{{ x }}\">y</a>", c)) ==
+        "<a href=\"\t/%2Fevil.example\">y</a>"
+    assert ok(render("<a href=\"/\t{{ x }}\">y</a>", c)) ==
+        "<a href=\"/\t%2Fevil.example\">y</a>"
+    assert ok(render("<a href=\"&#32;/{{ x }}\">y</a>", c)) ==
+        "<a href=\"&#32;/%2Fevil.example\">y</a>"
+}
+
+test "meta_and_css_quoted_entity_slash_prefix" {
+    let c = ctx()
+    c.insert("x", text("/evil.example"))
+    assert ok(render("<meta http-equiv=\"refresh\" content=\"0;url=&#47;{{ x }}\">", c)) ==
+        "<meta http-equiv=\"refresh\" content=\"0;url=&#47;%2Fevil.example\">"
+    assert ok(render("<meta http-equiv=\"refresh\" content=\"0;url='/{{ x }}'\">", c)) ==
+        "<meta http-equiv=\"refresh\" content=\"0;url='/%2Fevil.example'\">"
+    assert ok(render("<meta http-equiv=\"refresh\" content=\"0;url= /{{ x }}\">", c)) ==
+        "<meta http-equiv=\"refresh\" content=\"0;url= /%2Fevil.example\">"
+    assert ok(render("<meta http-equiv=\"refresh\" content=\"0;url=/\t{{ x }}\">", c)) ==
+        "<meta http-equiv=\"refresh\" content=\"0;url=/\t%2Fevil.example\">"
+    c.insert("x", text("/evil"))
+    assert ok(render("<style>.a{background:url(\"/{{ x }}\")}</style>", c)) ==
+        "<style>.a{background:url(\"/%5C2f evil\")}</style>"
+    assert ok(render("<style>@import \"/{{ x }}\";</style>", c)) ==
+        "<style>@import \"/%5C2f evil\";</style>"
+    assert ok(render("<div style=\"background:url('/{{ x }}')\"></div>", c)) ==
+        "<div style=\"background:url('/%5C2f evil')\"></div>"
+    c.insert("x", text("/"))
+    assert ok(render("<div style=\"background:url({{ x }}&sol;evil.example)\"></div>", c)) ==
+        "<div style=\"background:url(%5C2f &sol;evil.example)\"></div>"
+}
+
+test "url_assembly_inert_neighbours_still_render" {
+    let c = ctx()
+    c.insert("x", text("Ana"))
+    assert ok(render("<a href=\"/users/{{ x }}/edit\">y</a>", c)) ==
+        "<a href=\"/users/Ana/edit\">y</a>"
+    c.insert("x", text("page"))
+    assert ok(render("<a href=\"{{ x }}.html\">y</a>", c)) ==
+        "<a href=\"page.html\">y</a>"
+    assert ok(render("<a href=\"{{ x }}?t=1:2\">y</a>", c)) ==
+        "<a href=\"page?t=1:2\">y</a>"
+    assert ok(render("<a href=\"{{ x }}/edit\">y</a>", c)) ==
+        "<a href=\"page/edit\">y</a>"
+    c.insert("x", text("https://example.com/a"))
+    assert ok(render("<a href=\"{{ x }}\">y</a>", c)) ==
+        "<a href=\"https://example.com/a\">y</a>"
+    // A style element is rawtext: no character-reference
+    // decoding happens there, so this suffix cannot assemble
+    // a scheme and must not be rewritten.
+    c.insert("x", text("data"))
+    assert ok(render("<style>.a{background:url({{ x }}&#58;text/html)}</style>", c)) ==
+        "<style>.a{background:url(data&#58;text/html)}</style>"
 }

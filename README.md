@@ -17,16 +17,35 @@ wherever a value is only read: the host context is never deep-cloned per
 render, a `for` loop over a context list borrows the list and binds its
 variable by index (no clone of the list or of each item), and path
 output, conditions, `is defined` and `|length` read the value in place.
-On the canonical 50-user inheritance/loop benchmark that is 50 heap
+On the canonical 50-user inheritance/loop benchmark
+(preliminary, single machine — see Benchmark) that is 50 heap
 allocations per cached render, down from 1,308.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.4.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.4.0), so there is no pinned install command to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_template", source: .Path { path: "../bloodstack-template" }, caps: [] }
 ```
+
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-template` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-template"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-template/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 
 ## Quick start
 
@@ -176,7 +195,19 @@ safety belongs to another context (tier B):
   attributes, and `data-*` attributes bound from a static script.
 - `| url` validates a whole URL (http/https/mailto/tel/relative
   only; `javascript:`, `data:`, `//host`, and tab/case-disguised
-  schemes become `#`). `| urlencode` / `| urlsegment` / `| query`
+  schemes become `#`). It (and `| cssurl`) is valid only as the
+  entire attribute/`url()` value: a literal prefix/suffix or a
+  second output that could assemble a scheme or authority from
+  fragments (`href="{{ x | url }}:alert(1)"`, `href="/{{ x }}"`)
+  is rejected in strict mode and neutralized by the compat
+  writer in every other mode. Producer slots (include, block,
+  call/filter block) carry their slot context and are floored by
+  the writer the same way (JSON literal in `<script>`, `safe_url`
+  in a URL attribute, escaped in `srcdoc`); a fragment body
+  (macro, capture, call/filter block, block override, included
+  template) that ends inside a non-text context is rejected
+  tier-A instead of re-annotating the following output as text,
+  and importing a macro enforces the lint of its source template. `| urlencode` / `| urlsegment` / `| query`
   encode one URL *component* (`/` included) and are accepted by the
   lint only after a literal path/query prefix that already fixes
   the scheme. Never sanitize a URL with `| replace`.
@@ -195,7 +226,25 @@ safety belongs to another context (tier B):
   identifiers for `<style>` and style attributes, `| cssurl`
   scheme-validates then CSS-escapes a `url(...)` value, and
   `| srcdoc` encodes already-safe HTML into an `srcdoc` attribute
-  (plain text input is an error).
+  (plain text input is an error). CSS sub-contexts are classified
+  the way the browser reads them: character references in a style
+  attribute (`url&#40;`), CSS escapes (`\75rl(`, `@\69mport`),
+  comments (`/*c*/behavior:`), and strings are decoded/stripped
+  before deciding whether an output sits in `url()`/`@import`,
+  `expression()`/`behavior`, a declaration value, or a selector;
+  a long literal value cannot push the classifying opener out of
+  the analysis window. In the default engine a plain style value
+  passes through only when it matches an inert-value grammar
+  (keywords, dimensions, hex colors, quoted font names, and
+  allowlisted functions such as `rgb()`/`calc()`/`var()`);
+  property/selector injection shapes (`background-image:
+  image-set("...")`, `red !important`, `.a:hover`) are escaped
+  whole or replaced with an inert placeholder in selector
+  position. Meta `http-equiv`/`name` keywords are matched after
+  full character-reference decoding (long numeric references
+  included; an undecodable keyword fails closed), and the compat
+  writer guards the whole refresh grammar (`0;url=`, `0,`,
+  `0 `, leading C0 controls) against dangerous targets.
 - Safe markup (`safe(...)`, a macro result, a `{% set %}` capture)
   is a distinct type, and escaping it is a no-op: `| escape` is
   idempotent, so safe values are never escaped twice. `Safe` only
@@ -334,7 +383,16 @@ Notes:
   into one `-`, and drops edge dashes.
 - `length`, `truncate`, `capitalize`, `upper`/`lower`/`title` count
   and case-map characters, not bytes (case mapping covers ASCII,
-  Latin-1, Greek, and Cyrillic).
+  Latin-1, Greek, and Cyrillic). Slicing (`first`/`last`/`list`/
+  `truncate`/`reverse`, looping over a string) cuts on grapheme
+  clusters, so combining marks, flags, and ZWJ emoji sequences
+  are never split; visible text for `Safe` slicing decodes named
+  and numeric entities the way the HTML parser does (surrogates
+  and C1 controls included).
+- Integer arithmetic is exact i64: `+`/`-`/`*`/`//`/`**`, `sum`,
+  `abs`, and `| int` never round through f64 above 2^53, and
+  overflow is a render error, never a trap or a silent wrap
+  (`i64::MIN % -1` is `0`).
 - `number` groups thousands with commas and rounds to the given number
   of decimals (0 by default, at most 6).
 
@@ -539,6 +597,21 @@ string for unsafe HTML output positions without rendering it.
 
 ## Benchmark
 
+> **Preliminary — single machine, untagged version, exit criteria not
+> yet cleared.** The figures below describe this package at manifest
+> version 0.4.0 before any release tag exists, measured in one session
+> on one dedicated machine (details below). They have not been
+> reproduced on a second machine, which the umbrella
+> [BENCHMARKS.md](https://github.com/0xLulzSec/bloodstack/blob/main/BENCHMARKS.md)
+> exit criteria require before a headline claim, so do not quote them
+> as a headline result. Harness and per-round raw output:
+> [benchmarks/template](https://github.com/0xLulzSec/bloodstack/tree/main/benchmarks/template)
+> and
+> [results-2026-12-31-template-fix.md](https://github.com/0xLulzSec/bloodstack/blob/main/benchmarks/results-2026-12-31-template-fix.md).
+> The earlier ~6× tuning-round figure and the 1.9× cached / 14× fresh
+> second-machine figures describe earlier package versions and are
+> retired for this package; do not quote them.
+
 Canonical workload: a base template (197 bytes) and a page template
 that extends it (269 bytes; 466 bytes of source total), a 50-user
 context, layout inheritance with two blocks, `upper` and `length`
@@ -547,19 +620,28 @@ autoescaped fields; output is 2,922 bytes. "Cached" is
 compile-once, render-many on both sides (registered once with
 `Engine.add` here; a compiled template object reused on the other
 side, autoescape on). "Fresh" parses/compiles plus renders on
-every iteration. Seven interleaved rounds on one instabox machine
+every iteration — not identical work: this package re-registers
+both base and page templates every iteration, while Jinja2
+recompiles only the page and serves the base from its loader, so
+the fresh ratio is conservative for this package but must not be
+described as same-work. Seven interleaved rounds on one instabox machine
 (4 vCPUs, 8 GiB RAM, load average 0.08–0.41 during the run),
 Blood 0.0.28 release build, this package at 0.4.0, Python 3.13.5,
 Jinja2 3.1.6; 3,000 cached renders and 1,000 fresh renders per
 round, warm-up first, in-process timing. The correctness sample
-was byte-identical on both sides (`cmp` on the full sample line).
+matched on both sides in every round
+(`sample_len=2922`, `sample_fnv=718559575` in the raw output).
 Ratios describe this template, context size, feature mix, and
 machine only.
 
 | Metric (median ns/render) | This package | Jinja2 3.1.6 | Ratio |
 |---|---:|---:|---:|
 | Cached render | 12,738 | 136,025 | 0.09× |
-| Fresh parse + render | 39,066 | 1,067,127 | 0.04× |
+| Fresh parse + render | 39,277 | 1,067,127 | 0.04× |
+
+Fresh median corrected 2026-12-31: the seven raw rounds give
+39,277, not the 39,066 first published (39,066 was the round-6
+value; ratio unchanged at 0.04×).
 
 Cached ranges across the seven rounds: 12,340–13,576 here and
 134,076–136,580 for Jinja2. An earlier merged build regressed
@@ -575,12 +657,20 @@ templates, context sizes, feature mixes, or machines.
 
 ```bash
 blood check
-blood test    # 150 tests, including deterministic parser fuzz
-              # and XSS negative tests (cycle/filter taint, json
-              # in attributes, urlencode/url schemes, sandbox)
-              # and source/output budget caps (fuzz_tests.blood)
+blood test    # 209 tests declared in source (206 in tests.blood,
+              # 3 in fuzz_tests.blood), including deterministic
+              # parser fuzz and XSS negative tests (cycle/filter
+              # taint, json in attributes, urlencode/url schemes,
+              # sandbox) and source/output budget caps
 cd examples && blood run     # example app
 ```
+
+> CI is a pilot, not a release gate: `.github/workflows/ci.yml` runs
+> `blood check` and `blood test` with Blood 0.0.28 on `ubuntu-latest`
+> for every push and pull request, and its first run passed at
+> `d0f1393`. It is probe-non-gate until a deliberately broken change
+> is shown to fail it, a second OS cell exists, and the check is
+> required for merge; no release claim rests on it yet.
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the
 language.
@@ -592,4 +682,5 @@ each release states the Blood toolchain it was tested against.
 
 ## License
 
-MIT.
+MIT (`SPDX-License-Identifier: MIT`; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)). Security reports: see [SECURITY.md](SECURITY.md).

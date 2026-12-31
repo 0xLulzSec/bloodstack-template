@@ -1,1 +1,57 @@
-{"$schema":"https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.2.0.schema.json","blood":{"notes":"Blood is pre-alpha; exact-version compatibility is not guaranteed before Blood 1.0.","testedVersions":["0.0.28"]},"kind":"package","license":"MIT","maintainers":[{"github":"0xLulzSec"}],"maturity":"experimental","name":"bloodstack-template","packages":[{"access":[],"path":".","releaseTag":"v{version}"}],"platforms":["linux"],"repository":{"type":"git","url":"https://github.com/0xLulzSec/bloodstack-template"},"safety":{"notes":["Output is HTML-escaped by default and the context lint rejects tier-A positions (tag/attribute/event-handler names) in every engine except an explicit LintMode.Off, which strict mode never overrides; the raw filter, Safe values, and LintMode.Off disable that protection for what they are applied to.","Blood is early pre-alpha and its cryptography and TLS are unaudited; this package uses neither."]},"specVersion":"1.2.0","summary":"Jinja-style template engine in pure Blood with autoescaping, layout inheritance, includes, loops, conditionals, and filters.","topics":["templates","html","jinja","ssr"],"url":"https://github.com/0xLulzSec/bloodstack-template","usage":{"commands":[{"command":"Dep { name: \"bloodstack_template\", source: .Path { path: \"../bloodstack-template\" }, caps: [] }","label":"Path dependency (pre-tag)"}],"summary":"No release tag exists yet, so there is no pinned install to copy; vendor the repository as a path dependency until the freeze version is decided, then render templates through the documented engine API."},"version":"0.4.0"}
+{
+    "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.2.0.schema.json",
+    "blood": {
+        "notes": "Blood is pre-alpha; exact-version compatibility is not guaranteed before Blood 1.0.",
+        "testedVersions": [
+            "0.0.28"
+        ]
+    },
+    "kind": "package",
+    "license": "MIT",
+    "maintainers": [
+        {
+            "github": "0xLulzSec"
+        }
+    ],
+    "maturity": "experimental",
+    "name": "bloodstack-template",
+    "packages": [
+        {
+            "access": [],
+            "path": ".",
+            "releaseTag": "v{version}"
+        }
+    ],
+    "platforms": [
+        "linux"
+    ],
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/0xLulzSec/bloodstack-template"
+    },
+    "safety": {
+        "notes": [
+            "Output is HTML-escaped by default and the context lint rejects tier-A positions (tag/attribute/event-handler names) in every engine except an explicit LintMode.Off, which strict mode never overrides; the raw filter, Safe values, and LintMode.Off disable that protection for what they are applied to.",
+            "Blood is early pre-alpha and its cryptography and TLS are unaudited; this package uses neither."
+        ]
+    },
+    "specVersion": "1.2.0",
+    "summary": "Jinja-style template engine in pure Blood with autoescaping, layout inheritance, includes, loops, conditionals, and filters.",
+    "topics": [
+        "templates",
+        "html",
+        "jinja",
+        "ssr"
+    ],
+    "url": "https://github.com/0xLulzSec/bloodstack-template",
+    "usage": {
+        "commands": [
+            {
+                "command": "Dep { name: \"bloodstack_template\", source: .Path { path: \"../bloodstack-template\" }, caps: [] }",
+                "label": "Path dependency (pre-tag)"
+            }
+        ],
+        "summary": "No release tag exists yet, so there is no pinned install to copy; vendor the repository as a path dependency until the freeze version is decided, then render templates through the documented engine API."
+    },
+    "version": "0.4.0"
+}
