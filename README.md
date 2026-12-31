@@ -20,7 +20,7 @@ built per iteration, and locals are pushed and popped in place.
 ## Install
 
 ```bash
-blood pkg add github:0xLulzSec/bloodstack-template@v0.2.0 --name bloodstack_template
+blood pkg add github:0xLulzSec/bloodstack-template@v0.3.0 --name bloodstack_template
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
@@ -60,6 +60,7 @@ Context is a `Map<str, Value>`. Build values with the helpers:
 | `boolean(true)` | boolean |
 | `list(vec_of_values)` | list |
 | `.Map(map)` | nested object |
+| `safe("<b>x</b>")` / `.Safe(s)` | markup already escaped; never re-escaped |
 | `.Float(1.5)`, `.Null` | float / null |
 
 Nested access uses dot paths: `{{ user.name }}`, `{{ items.0 }}`. A name
@@ -93,8 +94,14 @@ that is not in the context renders as empty text.
 | `first` / `last` / `reverse` | `{{ items \| first }}` | first item |
 | `date("%Y-%m-%d")` | `{{ ts \| date("%Y-%m-%d %H:%M:%S") }}` | UTC, unix seconds |
 | `raw` / `safe`, `escape` / `e` | | |
+| `abs`, `int`, `float`, `string`, `list` | `{{ "-5" \| int + 1 }}` | `-4` |
+| `sort`, `unique`, `sum`, `min`, `max` | `{{ xs \| sort \| join("-") }}` | sorted list |
+| `wordcount`, `striptags` | `{{ html \| striptags }}` | text only |
 
-Filters chain: `{{ headline | slugify | upper }}`.
+Filters chain: `{{ headline | slugify | upper }}`, bind tighter than
+operators, work in any expression (`{% if xs | length > 2 %}`), and
+take expression arguments (`{{ nickname | default(fallback) }}`). An
+unknown filter is a render error, not silently ignored.
 
 Notes:
 
@@ -104,8 +111,12 @@ Notes:
   and `/`.
 - `json` output is marked safe; `<`, `>`, `&` and `'` inside strings are
   written as `\u003c`-style escapes, so it is safe to embed in a page.
-- `slugify` is ASCII: letters fold to lowercase, runs of anything else
-  become one `-`, and edge dashes are dropped.
+- `slugify` transliterates Latin-1 accents (`Crème brûlée` ->
+  `creme-brulee`), folds to lowercase, turns runs of anything else
+  into one `-`, and drops edge dashes.
+- `length`, `truncate`, `capitalize`, `upper`/`lower`/`title` count
+  and case-map characters, not bytes (case mapping covers ASCII,
+  Latin-1, Greek, and Cyrillic).
 - `number` groups thousands with commas and rounds to the given number
   of decimals (0 by default, at most 6).
 
@@ -118,8 +129,16 @@ Notes:
 {% if n > 10 %}big{% endif %}
 ```
 
-Comparisons: `==`, `!=`, `>`, `<`, `>=`, `<=`. Truthiness: `null`,
-`false`, `0`, empty string, empty list and empty map are falsy.
+Comparisons: `==`, `!=`, `>`, `<`, `>=`, `<=` (numbers numerically,
+text lexicographically, chained comparisons like `1 < n < 10` work),
+plus `in` / `not in` for lists, maps, and substrings, and
+`is defined` / `is not defined` / `is none`. Expressions also support
+arithmetic (`+ - * / // % **`, string/list `+`, `~` concatenation),
+parentheses, list literals, indexing (`items[0]`, `user["name"]`),
+float literals, and the conditional form
+`{{ "big" if n > 5 else "small" }}`. Division by zero is a render
+error. Truthiness: `null`, `false`, `0`, empty string, empty list and
+empty map are falsy.
 
 ### Loops
 
@@ -130,9 +149,14 @@ Comparisons: `==`, `!=`, `>`, `<`, `>=`, `<=`. Truthiness: `null`,
 ```
 
 `loop.index` (1-based), `loop.index0`, `loop.revindex`, `loop.revindex0`,
-`loop.first`, `loop.last`, `loop.length`. Loops nest, the inner `loop`
-shadows the outer one, and the loop variable does not leak after
-`{% endfor %}`.
+`loop.first`, `loop.last`, `loop.length`, `loop.depth`/`depth0`,
+`loop.previtem`/`nextitem`, and `loop.cycle("odd", "even")`. Loops
+nest, the inner `loop` shadows the outer one, and the loop variable
+does not leak after `{% endfor %}`. An `{% else %}` section renders
+when the iterable is empty. Iterating a map walks its keys in sorted
+order, `{% for k, v in map %}` unpacks key/value pairs (and list
+items unpack the same way), and iterating a string walks its
+characters.
 
 ### Macros
 
@@ -146,16 +170,26 @@ shadows the outer one, and the loop variable does not leak after
 ```
 
 - Arguments are positional or keyword (`name=value`); defaults are
-  evaluated in the caller's scope.
+  evaluated in the caller's scope and may reference earlier
+  parameters. Extra positional arguments collect into `varargs`,
+  extra keywords into `kwargs`, as in Jinja. Giving one parameter
+  twice (positional plus keyword, or a repeated keyword) is a render
+  error; an omitted required argument renders as empty.
 - A macro sees the render context and its own arguments, not the
   caller's local variables. Values inside the body are escaped as they
-  render, so the call result is safe to output; filters can still apply
-  to the whole result: `{{ card("Hello") | upper }}`.
-- Macros can call other macros. An unknown macro, an unknown keyword
-  argument, too many positional arguments, and runaway recursion are
-  render errors, never a panic.
-- Macros defined at the top level of a child template are available
-  inside its blocks.
+  render, so the call result is safe markup: it can be passed to
+  another macro, stored with `{% set %}`, tested in `{% if %}`, and
+  filtered (`{{ card("Hello") | upper }}`) without double-escaping.
+- Macros can call other macros, including siblings from the template
+  they were imported from. An unknown macro and runaway recursion
+  are render errors, never a panic.
+- Macros, imports, and `{% set %}` assignments at the top level of a
+  child template are available inside its blocks, and a child
+  template's macro shadows a parent macro of the same name.
+- Call blocks pass a body the macro renders with `caller()`; the
+  body runs in the caller's scope and can take arguments:
+  `{% call(item) list() %}<li>{{ item }}</li>{% endcall %}` with
+  `{{ caller(name) }}` inside the macro.
 
 Import macros from another registered template:
 
@@ -177,13 +211,25 @@ not leak back into the including template.
 {% block content %}...{% endblock %}
 ```
 
-Blocks not overridden keep the parent content. Inheritance chains work.
+Blocks not overridden keep the parent content. Inheritance chains
+work, `{{ super() }}` inside an override renders the parent version
+of the block (through every level of the chain), the parent name may
+be an expression (`{% extends layout %}`), comments may precede the
+`extends` tag, `{% endblock title %}` names are checked, a duplicate
+block name in one template is an error, and
+`{% block content required %}` errors when a child does not override
+it. Includes accept a list of fallback names, `ignore missing`, a
+dynamic name, and `without context`; an included template's blocks
+are its own — the including page's overrides do not leak into it.
 
 ### Comments, set, raw, filter blocks
 
 ```jinja
 {# not rendered #}
 {% set total = items | length %}
+{% set greeting %}hi {{ name }}{% endset %}
+{% set shout | upper %}hi {{ name }}{% endset %}
+{% with who = name %}{{ who }}{% endwith %}
 {% raw %}{{ name }} stays literal{% endraw %}
 {% filter upper %}hi {{ name }}{% endfilter %}
 ```
@@ -209,17 +255,45 @@ a  {{- name -}}  b
 ## Errors
 
 Rendering returns `Result<str, str>`: an unknown template, include,
-parent or macro, an unclosed tag, an unknown tag, a bad macro call and
-excessive recursion are errors with a message, never a panic.
+parent or macro, an unclosed tag, an unknown tag or filter, a bad
+expression, a bad macro call, division by zero, and excessive
+recursion are errors with a message, never a panic.
+
+## Known limits
+
+- An unset variable renders as empty text (there is no strict
+  undefined mode); use `is defined` or the `default` filter to check.
+- No dictionary literals, slicing, `is odd`/`is even` tests,
+  `loop.changed`, recursive loops, `{% do %}`, `{% autoescape %}`
+  (autoescaping is always on; use `| raw` per value), or
+  `{% trans %}`. Indexing takes a literal key (`items[0]`,
+  `user["name"]`), not a variable.
+- Case mapping covers ASCII, Latin-1, Greek, and Cyrillic; slugify
+  transliterates Latin-1 only. The `date` filter formats UTC with
+  English day/month names.
+- Blocks always see the surrounding loop variables (Jinja's
+  `scoped` behaviour); the `scoped` modifier is accepted and is a
+  no-op.
+- Macro/include/inheritance nesting is capped at 64 levels and
+  template tag nesting at 200, reported as render errors.
 
 ## Benchmark
 
-Cached render of one page template — a heading with `upper`, a 20-item
-loop with `loop.index`, a conditional and two escaped fields per item,
-and a footer — 5,000 renders per run, 9 paired rounds alternating order
-on a shared, heavily loaded 4-core VM (load average ~18), so treat the
-absolute numbers as noisy and the paired ratio as the signal. Every
-engine produced byte-identical output (6,400,000 bytes per run).
+Measured on v0.2.0. Cached (compile-once, render-many) render of one page template — a
+heading with `upper`, a 20-item loop with `loop.index`, a conditional
+and two escaped fields per item, and a footer; 1,280 bytes of output
+per render — 5,000 renders per run, 9 paired rounds alternating order
+on one shared, heavily loaded 4-core VM (load average ~18), Blood
+0.0.28, this package at 0.2.0, Jinja2 3.1.6 with autoescape on and a
+compiled template reused. Treat the absolute numbers as noisy and the
+paired ratio as the signal. Every engine produced byte-identical
+output (6,400,000 bytes per run). This is a single-machine result on
+this one template and data set; it has not been reproduced on a
+second machine, and no claim is made for other templates, context
+sizes, or feature mixes. (The umbrella benchmark in the Bloodstack
+repository measures a different workload — 466-byte base+page source,
+50 users, 2,922-byte output, two machines — and reports its own
+scoped ratios there; do not mix the two.)
 
 | Engine | Median | Min |
 |---|---|---|
@@ -227,9 +301,12 @@ engine produced byte-identical output (6,400,000 bytes per run).
 | This package, current | 0.581 s | 0.206 s |
 | Jinja2 3.1.6 (Python, autoescape on, compiled template) | 3.461 s | 2.170 s |
 
-That is roughly 1.9× faster than the previous cached-render path
-(median paired ratio 0.45) and roughly 6× faster than Jinja2 on the
-same template and data. The tuning: pre-parsed filters, one growable
+On that workload and machine only, that is roughly 1.9× faster than
+this package's own previous cached-render path (median paired ratio
+0.45 — a before/after tuning ratio, not a comparison against
+Jinja2) and a ratio of medians of roughly 6× against Jinja2 3.1.6
+(3.461 s vs 0.581 s median per 5,000-render run) on the same
+template and data. The tuning: pre-parsed filters, one growable
 output buffer instead of string concatenation per node, borrowed value
 lookup with in-place writing for text/integer/boolean output, loop
 state as a stack instead of a map allocated per iteration, and locals
@@ -239,7 +316,7 @@ pushed/popped in place instead of cloned per iteration.
 
 ```bash
 blood check
-blood test    # 46 tests
+blood test    # 68 tests
 blood run     # example app
 ```
 

@@ -213,9 +213,51 @@ test "macro with filter on call" {
 
 test "macro errors" {
     assert render("{{ nope() }}", c2()) is .Err(_)
-    assert render("{% macro m(a) %}x{% endmacro %}{{ m(1, 2) }}", c2()) is .Err(_)
-    assert render("{% macro m(a) %}x{% endmacro %}{{ m(b=1) }}", c2()) is .Err(_)
     assert render("{% macro m() %}{{ m() }}{% endmacro %}{{ m() }}", c2()) is .Err(_)
+    // Giving one parameter twice is an error, as in Jinja.
+    assert render("{% macro m(a) %}x{% endmacro %}{{ m(1, a=2) }}", c2()) is .Err(_)
+    assert render("{% macro m(a) %}x{% endmacro %}{{ m(a=1, a=2) }}", c2()) is .Err(_)
+}
+
+test "macro varargs and kwargs" {
+    let src = "{% macro m(a) %}{{ a }}|{{ varargs | join(\"-\") }}|{{ kwargs.b }}{% endmacro %}{{ m(1, 2, 3, b=4) }}"
+    assert ok(render(src, c2())) == "1|2-3|4"
+    assert ok(render("{% macro m(a) %}{{ varargs | length }}:{{ kwargs | length }}{% endmacro %}{{ m(1) }}", c2())) == "0:0"
+}
+
+test "macro call in any expression position" {
+    let src = "{% macro inner() %}<i>{{ name }}</i>{% endmacro %}{% macro outer(x) %}[{{ x }}]{% endmacro %}{{ outer(inner()) }}"
+    assert ok(render(src, c2())) == "[<i>Ana</i>]"
+    assert ok(render("{% macro m() %}<b>x</b>{% endmacro %}{% set v = m() %}{{ v }}", c2())) == "<b>x</b>"
+    assert ok(render("{% macro m() %}yes{% endmacro %}{% if m() %}Y{% else %}N{% endif %}", c2())) == "Y"
+    assert ok(render("{% macro m() %}hi{% endmacro %}{{ m() | upper }}", c2())) == "HI"
+}
+
+test "macro default references earlier parameter" {
+    let src = "{% macro m(a, b=a) %}{{ a }}-{{ b }}{% endmacro %}{{ m(name) }}"
+    assert ok(render(src, c2())) == "Ana-Ana"
+}
+
+test "call block and caller arguments" {
+    let src = "{% macro wrap() %}<div>{{ caller() }}</div>{% endmacro %}{% call wrap() %}hi {{ name }}{% endcall %}"
+    assert ok(render(src, c2())) == "<div>hi Ana</div>"
+    let src2 = "{% macro list() %}<ul>{{ caller(name) }}</ul>{% endmacro %}{% call(item) list() %}<li>{{ item }}</li>{% endcall %}"
+    assert ok(render(src2, c2())) == "<ul><li>Ana</li></ul>"
+    assert render("{{ caller() }}", c2()) is .Err(_)
+}
+
+test "import namespace and sibling macros" {
+    let e = Engine.new()
+    e.add("macros", "{% macro dot() %}.{% endmacro %}{% macro badge(t) %}<b>{{ t }}{{ dot() }}</b>{% endmacro %}")
+    assert ok(e.render_str("{% import \"macros\" as m %}{{ m.badge(name) }}", c2())) == "<b>Ana.</b>"
+    assert ok(e.render_str("{% from \"macros\" import badge %}{{ badge(name) }}", c2())) == "<b>Ana.</b>"
+}
+
+test "import without context hides variables" {
+    let e = Engine.new()
+    e.add("macros", "{% macro who() %}[{{ name }}]{% endmacro %}")
+    assert ok(e.render_str("{% from \"macros\" import who without context %}{{ who() }}", c2())) == "[]"
+    assert ok(e.render_str("{% from \"macros\" import who with context %}{{ who() }}", c2())) == "[Ana]"
 }
 
 test "from import macro" {
@@ -278,4 +320,138 @@ test "loop revindex and nested loop restore" {
 
 test "loop variable does not leak" {
     assert ok(render("{% for x in xs %}{% endfor %}[{{ x }}]", c2())) == "[]"
+}
+
+test "child macro shadows parent macro" {
+    let e = Engine.new()
+    e.add("base", "{% macro hi() %}PARENT{% endmacro %}{% block b %}{% endblock %}")
+    e.add("page", "{% extends \"base\" %}{% macro hi() %}CHILD{% endmacro %}{% block b %}{{ hi() }}{% endblock %}")
+    assert ok(e.render("page", c2())) == "CHILD"
+}
+
+test "child top level import and set" {
+    let e = Engine.new()
+    e.add("macros", "{% macro badge(t) %}<b>{{ t }}</b>{% endmacro %}")
+    e.add("base", "{% block b %}{% endblock %}")
+    e.add("page", "{% extends \"base\" %}{% from \"macros\" import badge %}{% set who = name %}{% block b %}{{ badge(who) }}{% endblock %}")
+    assert ok(e.render("page", c2())) == "<b>Ana</b>"
+}
+
+test "super renders parent block" {
+    let e = Engine.new()
+    e.add("base", "{% block b %}BASE{% endblock %}")
+    e.add("mid", "{% extends \"base\" %}{% block b %}MID({{ super() }}){% endblock %}")
+    e.add("page", "{% extends \"mid\" %}{% block b %}PAGE({{ super() }}){% endblock %}")
+    assert ok(e.render("page", c2())) == "PAGE(MID(BASE))"
+    assert ok(e.render("mid", c2())) == "MID(BASE)"
+    assert render("{% block b %}{{ super() }}{% endblock %}", c2()) is .Err(_)
+}
+
+test "dynamic extends and comment before extends" {
+    let e = Engine.new()
+    e.add("base", "{% block b %}B{% endblock b %}")
+    let c = c2()
+    c.insert("layout", text("base"))
+    e.add("page", "{# note #}{% extends layout %}{% block b %}P{% endblock b %}")
+    assert ok(e.render("page", c)) == "P"
+}
+
+test "duplicate block and required block errors" {
+    let e = Engine.new()
+    e.add("base", "{% block b %}B{% endblock %}")
+    e.add("page", "{% extends \"base\" %}{% block b %}1{% endblock %}{% block b %}2{% endblock %}")
+    assert e.render("page", c2()) is .Err(_)
+    let e2 = Engine.new()
+    e2.add("base", "{% block b required %}{% endblock %}")
+    e2.add("page", "{% extends \"base\" %}")
+    assert e2.render("page", c2()) is .Err(_)
+    e2.add("full", "{% extends \"base\" %}{% block b %}ok{% endblock %}")
+    assert ok(e2.render("full", c2())) == "ok"
+}
+
+test "include does not leak block overrides" {
+    let e = Engine.new()
+    e.add("incbase", "<{% block b %}INC{% endblock %}>")
+    e.add("inc", "{% extends \"incbase\" %}")
+    e.add("base", "{% block b %}BASE{% endblock %}|{% include \"inc\" %}")
+    e.add("page", "{% extends \"base\" %}{% block b %}PAGE{% endblock %}")
+    assert ok(e.render("page", c2())) == "PAGE|<INC>"
+}
+
+test "include list ignore missing and without context" {
+    let e = Engine.new()
+    e.add("part", "[{{ name }}]")
+    assert ok(e.render_str("{% include [\"nope\", \"part\"] %}", c2())) == "[Ana]"
+    assert ok(e.render_str("a{% include \"nope\" ignore missing %}b", c2())) == "ab"
+    assert ok(e.render_str("{% include \"part\" without context %}", c2())) == "[]"
+    assert e.render_str("{% include \"nope\" %}", c2()) is .Err(_)
+}
+
+test "for else and loop helpers" {
+    assert ok(render("{% for x in missing %}{{ x }}{% else %}EMPTY{% endfor %}", c2())) == "EMPTY"
+    assert ok(render("{% for x in xs %}{{ loop.cycle(\"odd\", \"even\") }} {% endfor %}", c2())) == "odd even odd "
+    assert ok(render("{% for x in xs %}{{ loop.previtem | default(\"-\") }}{{ loop.nextitem | default(\"-\") }};{% endfor %}", c2())) == "-b;ac;b-;"
+    assert ok(render("{% for a in xs %}{% for b in xs %}{{ loop.depth }}{% endfor %}{% endfor %}", c2())) == "222222222"
+}
+
+test "for over map and unpacking" {
+    let c = c2()
+    let m = Map.new<str, Value>()
+    m.insert("b", int(2))
+    m.insert("a", int(1))
+    c.insert("m", .Map(m))
+    assert ok(render("{% for k, v in m %}{{ k }}={{ v }};{% endfor %}", c)) == "a=1;b=2;"
+    assert ok(render("{% for k in m %}{{ k }}{% endfor %}", c)) == "ab"
+}
+
+test "expressions arithmetic comparison in defined ternary" {
+    assert ok(render("{{ n + 1 }} {{ n * 2 }} {{ n // 2 }} {{ n % 3 }} {{ 2 ** 3 }}", c2())) == "8 14 3 1 8"
+    assert ok(render("{{ \"a\" ~ name ~ \"!\" }}", c2())) == "aAna!"
+    assert ok(render("{% if 1 < n < 10 %}Y{% endif %}", c2())) == "Y"
+    assert ok(render("{% if \"b\" in xs %}Y{% endif %}{% if \"z\" not in xs %}N{% endif %}", c2())) == "YN"
+    assert ok(render("{% if nickname is not defined %}none{% endif %}{% if name is defined %}yes{% endif %}", c2())) == "noneyes"
+    assert ok(render("{{ \"big\" if n > 5 else \"small\" }}", c2())) == "big"
+    assert ok(render("{{ 1.5 + 1 }} {{ xs[1] }}", c2())) == "2.5 b"
+    assert ok(render("{% if xs | length > 2 %}Y{% endif %}", c2())) == "Y"
+    assert render("{{ 1 / 0 }}", c2()) is .Err(_)
+    assert render("{{ name | nosuchfilter }}", c2()) is .Err(_)
+}
+
+test "filter arguments are expressions" {
+    let c = c2()
+    c.insert("fallback", text("fb"))
+    c.insert("sep", text("+"))
+    assert ok(render("{{ nickname | default(fallback) }}", c)) == "fb"
+    assert ok(render("{{ xs | join(sep) }}", c)) == "a+b+c"
+}
+
+test "set block and with block" {
+    assert ok(render("{% set greeting %}hi {{ name }}{% endset %}[{{ greeting }}]", c2())) == "[hi Ana]"
+    assert ok(render("{% set greeting | upper %}hi {{ name }}{% endset %}{{ greeting }}", c2())) == "HI ANA"
+    assert ok(render("{% with who = name %}{{ who }}{% endwith %}[{{ who }}]", c2())) == "Ana[]"
+}
+
+test "utf8 filters do not panic" {
+    assert ok(render("{{ \"héllo\" | length }}", c2())) == "5"
+    assert ok(render("{{ \"élan\" | capitalize }}", c2())) == "Élan"
+    assert ok(render("{{ \"héllo\" | upper }}", c2())) == "HÉLLO"
+    assert ok(render("{{ \"Crème brûlée\" | slugify }}", c2())) == "creme-brulee"
+}
+
+test "date filter negative and names" {
+    assert ok(render("{{ -1 | date(\"%Y-%m-%d %H:%M:%S\") }}", c2())) == "1969-12-31 23:59:59"
+    let c = c2()
+    c.insert("ts", int(0))
+    assert ok(render("{{ ts | date(\"%a %b %e %Y\") }}", c)) == "Thu Jan 1 1970"
+}
+
+test "tag close inside string literal" {
+    assert ok(render("{{ \"}}\" }}", c2())) == "}}"
+    assert ok(render("{% if name == \"%}\" %}Y{% else %}N{% endif %}", c2())) == "N"
+}
+
+test "extra filters" {
+    assert ok(render("{{ -5 | abs }} {{ \"42\" | int + 1 }}", c2())) == "5 43"
+    assert ok(render("{{ xs | sort | join(\"-\") }}", c2())) == "a-b-c"
+    assert ok(render("{{ \"<p>hi</p>\" | striptags }}", c2())) == "hi"
 }

@@ -16,11 +16,15 @@ pub enum Value {
     Int(i64)
     Float(f64)
     Text(str)
+    // Markup that is already escaped / safe to output as-is, the way
+    // a macro call result or a {% set %} block capture is in Jinja.
+    Safe(str)
     List(Vec<Value>)
     Map(Map<str, Value>)
 }
 
 pub fn text(s: str) -> Value { .Text(s.clone()) }
+pub fn safe(s: str) -> Value { .Safe(s.clone()) }
 pub fn int(n: i64) -> Value { .Int(n) }
 pub fn boolean(b: bool) -> Value { .Bool(b) }
 pub fn list(items: Vec<Value>) -> Value { .List(items.clone()) }
@@ -61,10 +65,17 @@ pub fn render(source: str, context: Map<str, Value>) -> Result<str, str> {
 fn render_root(e: Engine, c: Compiled, context: Map<str, Value>) -> Result<str, str> {
     let cap = if c.source_len < 2048 { 2048 } else if c.source_len > 65536 { 65536 } else { c.source_len }
     let out = std.bytes.Bytes.with_capacity(cap)
-    let locals = Vec.new<(str, Value)>()
-    let macros = Map.new<str, MacroDefn>()
-    let loops = Vec.new<(u64, u64)>()
-    let r = render_compiled(e, c, context, mut locals, mut out, Map.new<str, Vec<Node>>(), mut macros, mut loops, 0)
+    let env = Env {
+        context: context.clone(),
+        locals: Vec.new<(str, Value)>(),
+        loops: Vec.new<LoopState>(),
+        macros: Map.new<str, MacroDefn>(),
+        chain: Vec.new<Map<str, Vec<Node>>>(),
+        protected: Vec.new<str>(),
+        supers: Vec.new<BlockFrame>(),
+        depth: 0,
+    }
+    let r = render_compiled(e, c, mut env, mut out)
     match r {
         .Ok(_) => .Ok(out.to_str() ?? "".clone()),
         .Err(m) => .Err(m.clone()),
@@ -78,6 +89,10 @@ enum Expr {
     And(Vec<Expr>)
     Or(Vec<Expr>)
     Cmp(str, Vec<Expr>)
+    Bin(str, Vec<Expr>)
+    Defined(Vec<Expr>, bool)
+    ListLit(Vec<Expr>)
+    Filtered(Vec<Expr>, Vec<Filter>)
     Call(str, Vec<(str, Expr)>)
 }
 
@@ -90,50 +105,144 @@ enum Filter {
     Title
     Trim
     Length
-    Default(Value)
-    Join(str)
-    Date(str)
-    Truncate(u64, str)
+    Default(Vec<Expr>)
+    Join(Vec<Expr>)
+    Date(Vec<Expr>)
+    Truncate(Vec<Expr>)
     UrlEncode
     Json
     Slugify
-    Number(u64)
-    Replace(str, str)
+    Number(Vec<Expr>)
+    Replace(Vec<Expr>)
     First
     Last
     Reverse
-    Unknown
+    Abs
+    IntConv
+    FloatConv
+    StringConv
+    ListConv
+    Sort
+    Unique
+    Sum
+    Min
+    Max
+    WordCount
+    StripTags
 }
 
 enum Node {
     Text(str)
-    Output(Expr, Vec<Filter>)
+    Output(Expr)
     If(Vec<(Expr, bool, Vec<Node>)>)
-    For(str, Expr, Vec<Node>)
-    Include(str)
-    Block(str, Vec<Node>)
-    Set(str, Expr, Vec<Filter>)
+    For(Vec<str>, Expr, Vec<Node>, Vec<Node>)
+    Include(Vec<Expr>, bool, bool)
+    Block(str, Vec<Node>, bool)
+    Set(str, Expr)
+    SetBlock(str, Vec<Filter>, Vec<Node>)
     MacroDef(str, Vec<(str, Expr, bool)>, Vec<Node>)
-    FromImport(str, Vec<(str, str)>)
+    FromImport(str, Vec<(str, str)>, bool)
+    ImportNs(str, str, bool)
+    CallBlock(Expr, Vec<str>, Vec<Node>)
+    With(Vec<(str, Expr)>, Vec<Node>)
     FilterBlock(Vec<Filter>, Vec<Node>)
 }
 
 struct MacroDefn {
     params: Vec<(str, Expr, bool)>
     body: Vec<Node>
+    // Macros from the template this macro was imported from, so an
+    // imported macro can call its siblings. Empty for local macros.
+    home: Map<str, MacroDefn>
+    with_context: bool
+    // Call-block caller: body plus the call-site scope it captures.
+    is_caller: bool
+    caller_params: Vec<str>
+    caller_locals: Vec<(str, Value)>
+    caller_loops: Vec<LoopState>
+    caller_supers: Vec<BlockFrame>
+    caller_context: Map<str, Value>
+}
+
+fn macro_defn(params: Vec<(str, Expr, bool)>, body: Vec<Node>) -> MacroDefn {
+    MacroDefn {
+        params: params.clone(),
+        body: body.clone(),
+        home: Map.new<str, MacroDefn>(),
+        with_context: true,
+        is_caller: false,
+        caller_params: Vec.new<str>(),
+        caller_locals: Vec.new<(str, Value)>(),
+        caller_loops: Vec.new<LoopState>(),
+        caller_supers: Vec.new<BlockFrame>(),
+        caller_context: Map.new<str, Value>(),
+    }
+}
+
+struct ImportSpec {
+    tpl: str
+    names: Vec<(str, str)>
+    alias: str
+    with_context: bool
+    is_namespace: bool
 }
 
 struct Compiled {
-    parent: str
+    parent_expr: Expr
+    has_parent: bool
     blocks: Map<str, Vec<Node>>
     macros: Map<str, MacroDefn>
+    imports: Vec<ImportSpec>
+    // Top-level set/import/macro nodes of a child template, executed
+    // before the parent renders (Jinja runs them too).
+    top_nodes: Vec<Node>
     nodes: Vec<Node>
     error: str
     source_len: u64
 }
 
 fn empty_compiled() -> Compiled {
-    Compiled { parent: "".clone(), blocks: Map.new<str, Vec<Node>>(), macros: Map.new<str, MacroDefn>(), nodes: Vec.new<Node>(), error: "".clone(), source_len: 0 }
+    Compiled {
+        parent_expr: .Lit(.Null),
+        has_parent: false,
+        blocks: Map.new<str, Vec<Node>>(),
+        macros: Map.new<str, MacroDefn>(),
+        imports: Vec.new<ImportSpec>(),
+        top_nodes: Vec.new<Node>(),
+        nodes: Vec.new<Node>(),
+        error: "".clone(),
+        source_len: 0,
+    }
+}
+
+struct LoopState {
+    index: u64
+    len: u64
+    items: Vec<Value>
+}
+
+struct BlockFrame {
+    name: str
+    default_body: Vec<Node>
+    // Next index into Env.chain to search for a super() body.
+    next_index: u64
+    has_super: bool
+}
+
+// Mutable render state, threaded through rendering and evaluation so
+// macro calls work in any expression position, not just output.
+struct Env {
+    context: Map<str, Value>
+    locals: Vec<(str, Value)>
+    loops: Vec<LoopState>
+    macros: Map<str, MacroDefn>
+    // Block overrides, most-derived template first.
+    chain: Vec<Map<str, Vec<Node>>>
+    // Macro names defined by a more-derived template; ancestors must
+    // not overwrite them.
+    protected: Vec<str>
+    supers: Vec<BlockFrame>
+    depth: u64
 }
 
 fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
@@ -172,12 +281,13 @@ fn split_top(s: str, sep: u8) -> Vec<str> {
         if i >= s.len() { break }
         let b = s.byte(i)
         if quote != 0 {
-            if b == quote { quote = 0 }
+            if b == 92 { i = i + 1 }
+            else if b == quote { quote = 0 }
         } else if b == 34 || b == 39 {
             quote = b
-        } else if b == 40 || b == 91 {
+        } else if b == 40 || b == 91 || b == 123 {
             depth = depth + 1
-        } else if b == 41 || b == 93 {
+        } else if b == 41 || b == 93 || b == 125 {
             if depth > 0 { depth = depth - 1 }
         } else if b == sep && depth == 0 {
             parts.push(s[start..i].clone())
@@ -189,10 +299,34 @@ fn split_top(s: str, sep: u8) -> Vec<str> {
     parts
 }
 
+// Decode backslash escapes in a quoted template string literal.
+fn decode_escapes(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92 && i + 1 < s.len() {
+            let esc = s.byte(i + 1)
+            if esc == 110 { buf.push_byte(10) }
+            else if esc == 116 { buf.push_byte(9) }
+            else if esc == 114 { buf.push_byte(13) }
+            else if esc == 48 { buf.push_byte(0) }
+            else { buf.push_byte(esc) }
+            i = i + 2
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
 fn unquote(tok: str) -> str {
     let t = tok.trim()
     if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
-        return t[1..t.len() - 1].clone()
+        return decode_escapes(t[1..t.len() - 1].clone())
     }
     t.clone()
 }
@@ -210,6 +344,14 @@ fn is_ident(s: str) -> bool {
     true
 }
 
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
 // ---------- value helpers ----------
 
 fn truthy(v: Value) -> bool {
@@ -219,6 +361,7 @@ fn truthy(v: Value) -> bool {
         .Int(n) => n != 0,
         .Float(f) => f != 0.0,
         .Text(s) => !s.is_empty(),
+        .Safe(s) => !s.is_empty(),
         .List(xs) => !xs.is_empty(),
         .Map(m) => !m.is_empty(),
     }
@@ -231,6 +374,7 @@ fn display(v: Value) -> str {
         .Int(n) => "${n}",
         .Float(f) => "${f}",
         .Text(s) => s.clone(),
+        .Safe(s) => s.clone(),
         .List(xs) => {
             let parts = Vec.new<str>()
             for x in xs { parts.push(display(x)) }
@@ -238,6 +382,10 @@ fn display(v: Value) -> str {
         },
         .Map(_) => "[object]",
     }
+}
+
+fn is_safe(v: Value) -> bool {
+    match v { .Safe(_) => true, _ => false }
 }
 
 fn escape_into(mut out: std.bytes.Bytes, s: str) {
@@ -264,7 +412,7 @@ fn escape_html(s: str) -> str {
 }
 
 // Write a value straight into the output buffer, no intermediate string
-// for the common Text/Int/Bool cases.
+// for the common Text/Int/Bool cases. Safe values are never escaped.
 fn write_value(mut out: std.bytes.Bytes, v: Value, raw: bool) {
     match v {
         .Null => {},
@@ -272,6 +420,7 @@ fn write_value(mut out: std.bytes.Bytes, v: Value, raw: bool) {
         .Int(n) => out.push_i64(n),
         .Float(f) => out.push_str("${f}"),
         .Text(s) => { if raw { out.push_str(s) } else { escape_into(mut out, s) } },
+        .Safe(s) => out.push_str(s),
         .List(xs) => {
             let i: u64 = 0
             for x in xs {
@@ -284,25 +433,171 @@ fn write_value(mut out: std.bytes.Bytes, v: Value, raw: bool) {
     }
 }
 
-fn ascii_case(s: str, upper: bool) -> str {
+// Decode one UTF-8 codepoint at byte offset i; returns (codepoint, width).
+fn decode_cp(s: str, i: u64) -> (u64, u64) {
+    let b0 = s.byte(i).to_u64()
+    if b0 < 128 { return (b0, 1) }
+    if b0 >= 194 && b0 <= 223 && i + 1 < s.len() {
+        return ((b0 - 192) * 64 + (s.byte(i + 1).to_u64() - 128), 2)
+    }
+    if b0 >= 224 && b0 <= 239 && i + 2 < s.len() {
+        return ((b0 - 224) * 4096 + (s.byte(i + 1).to_u64() - 128) * 64 + (s.byte(i + 2).to_u64() - 128), 3)
+    }
+    if b0 >= 240 && i + 3 < s.len() {
+        return ((b0 - 240) * 262144 + (s.byte(i + 1).to_u64() - 128) * 4096 + (s.byte(i + 2).to_u64() - 128) * 64 + (s.byte(i + 3).to_u64() - 128), 4)
+    }
+    (b0, 1)
+}
+
+fn push_cp(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+// Case-map one codepoint: ASCII, Latin-1 letters, Greek and Cyrillic
+// ranges. Other scripts pass through unchanged.
+fn map_cp_case(cp: u64, upper: bool) -> u64 {
+    if upper {
+        if cp >= 97 && cp <= 122 { return cp - 32 }
+        if cp >= 224 && cp <= 254 && cp != 247 { return cp - 32 }
+        if cp == 255 { return 376 }
+        if cp >= 945 && cp <= 969 && cp != 962 { return cp - 32 }
+        if cp == 962 { return 931 }
+        if cp >= 1072 && cp <= 1103 { return cp - 32 }
+        if cp == 1105 { return 1025 }
+    } else {
+        if cp >= 65 && cp <= 90 { return cp + 32 }
+        if cp >= 192 && cp <= 222 && cp != 215 { return cp + 32 }
+        if cp == 376 { return 255 }
+        if cp >= 913 && cp <= 937 && cp != 930 { return cp + 32 }
+        if cp >= 1040 && cp <= 1071 { return cp + 32 }
+        if cp == 1025 { return 1105 }
+    }
+    cp
+}
+
+fn case_map(s: str, upper: bool) -> str {
     let buf = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
-        let b = s.byte(i)
-        if upper && b >= 97 && b <= 122 { buf.push_byte(b - 32) }
-        else if !upper && b >= 65 && b <= 90 { buf.push_byte(b + 32) }
-        else { buf.push_byte(b) }
-        i = i + 1
+        let decoded = decode_cp(s, i)
+        push_cp(mut buf, map_cp_case(decoded.0, upper))
+        i = i + decoded.1
     }
     buf.to_str() ?? s.clone()
 }
 
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > s.len() { break }
+        if s.is_char_boundary(i) { n = n + 1 }
+        i = i + 1
+    }
+    if n == 0 { 0 } else { n - 1 }
+}
+
+// Byte offset just past the first character, 0 for empty text.
+fn first_char_end(s: str) -> u64 {
+    let end: u64 = 1
+    loop {
+        if end >= s.len() || s.is_char_boundary(end) { break }
+        end = end + 1
+    }
+    if s.is_empty() { 0 } else { end }
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    let r = try std.num.parse_f64(s)
+    r.ok()
+}
+
+fn to_number(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(f) => .Some(f),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Text(s) => parse_f64_opt(s.trim()),
+        .Safe(s) => parse_f64_opt(s.trim()),
+        _ => .None,
+    }
+}
+
+fn value_eq(a: Value, b: Value) -> bool {
+    let na = to_number(a)
+    let nb = to_number(b)
+    let a_numeric = match a { .Int(_) => true, .Float(_) => true, _ => false }
+    let b_numeric = match b { .Int(_) => true, .Float(_) => true, _ => false }
+    if a_numeric && b_numeric {
+        return (na ?? 0.0) == (nb ?? 0.0)
+    }
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .List(xs) => match b {
+            .List(ys) => {
+                if xs.len() != ys.len() { return false }
+                let i: u64 = 0
+                loop {
+                    if i >= xs.len() { break }
+                    if !value_eq(xs[i], ys[i]) { return false }
+                    i = i + 1
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => display(a) == display(b),
+    }
+}
+
 fn compare(op: str, a: Value, b: Value) -> bool {
-    if op == "==" { return display(a) == display(b) }
-    if op == "!=" { return display(a) != display(b) }
-    let x = match a { .Int(n) => n.to_f64(), .Float(f) => f, _ => 0.0 }
-    let y = match b { .Int(n) => n.to_f64(), .Float(f) => f, _ => 0.0 }
+    if op == "==" { return value_eq(a, b) }
+    if op == "!=" { return !value_eq(a, b) }
+    if op == "in" || op == "not in" {
+        let found = match b {
+            .List(xs) => {
+                let hit = false
+                for x in xs { if value_eq(a, x) { hit = true } }
+                hit
+            },
+            .Map(m) => m.contains(display(a)),
+            .Text(s) => s.contains(display(a)),
+            .Safe(s) => s.contains(display(a)),
+            _ => false,
+        }
+        return if op == "in" { found } else { !found }
+    }
+    let na = to_number(a)
+    let nb = to_number(b)
+    let a_numeric = match a { .Int(_) => true, .Float(_) => true, _ => false }
+    let b_numeric = match b { .Int(_) => true, .Float(_) => true, _ => false }
+    if a_numeric && b_numeric {
+        let x = na ?? 0.0
+        let y = nb ?? 0.0
+        if op == ">" { return x > y }
+        if op == "<" { return x < y }
+        if op == ">=" { return x >= y }
+        if op == "<=" { return x <= y }
+        return false
+    }
+    let x = display(a)
+    let y = display(b)
     if op == ">" { return x > y }
     if op == "<" { return x < y }
     if op == ">=" { return x >= y }
@@ -311,80 +606,6 @@ fn compare(op: str, a: Value, b: Value) -> bool {
 }
 
 // ---------- filters (parsed once at compile time) ----------
-
-fn filter_args(f: str) -> Vec<str> {
-    let open = find_opt(f, "(", 0)
-    if open is .None { return Vec.new<str>() }
-    let o = open ?? 0
-    if !f.ends_with(")") { return Vec.new<str>() }
-    let inner = f[o + 1..f.len() - 1].trim()
-    if inner.is_empty() { return Vec.new<str>() }
-    split_top(inner, 44)
-}
-
-fn parse_filter(raw: str) -> Filter {
-    let f = raw.trim()
-    let open = find_opt(f, "(", 0)
-    let name = match open { .Some(o) => f[0..o].trim(), .None => f.clone() }
-    let args = filter_args(f)
-    if name == "raw" || name == "safe" { return .Raw }
-    if name == "escape" || name == "e" { return .Escape }
-    if name == "upper" { return .Upper }
-    if name == "lower" { return .Lower }
-    if name == "capitalize" { return .Capitalize }
-    if name == "title" { return .Title }
-    if name == "trim" { return .Trim }
-    if name == "length" || name == "len" || name == "count" { return .Length }
-    if name == "urlencode" { return .UrlEncode }
-    if name == "json" || name == "tojson" { return .Json }
-    if name == "slugify" { return .Slugify }
-    if name == "first" { return .First }
-    if name == "last" { return .Last }
-    if name == "reverse" { return .Reverse }
-    if name == "default" || name == "d" {
-        if args.is_empty() { return .Default(.Text("".clone())) }
-        let a = args[0].trim()
-        if a == "true" { return .Default(.Bool(true)) }
-        if a == "false" { return .Default(.Bool(false)) }
-        let n = std.num.parse_i64(a) ?? 0
-        if "${n}" == a { return .Default(.Int(n)) }
-        return .Default(.Text(unquote(a)))
-    }
-    if name == "join" {
-        if args.is_empty() { return .Join(", ".clone()) }
-        return .Join(unquote(args[0]))
-    }
-    if name == "date" {
-        if args.is_empty() { return .Date("%Y-%m-%d".clone()) }
-        return .Date(unquote(args[0]))
-    }
-    if name == "truncate" {
-        let n = if args.is_empty() { 255 } else { std.num.parse_u64(args[0].trim()) ?? 255 }
-        let end = if args.len() > 1 { unquote(args[1]) } else { "...".clone() }
-        return .Truncate(n, end)
-    }
-    if name == "number" {
-        let d = if args.is_empty() { 0 } else { std.num.parse_u64(args[0].trim()) ?? 0 }
-        return .Number(if d > 6 { 6 } else { d })
-    }
-    if name == "replace" {
-        let from = if args.is_empty() { "".clone() } else { unquote(args[0]) }
-        let to = if args.len() > 1 { unquote(args[1]) } else { "".clone() }
-        return .Replace(from, to)
-    }
-    .Unknown
-}
-
-fn parse_filters(parts: Vec<str>, from: u64) -> Vec<Filter> {
-    let filters = Vec.new<Filter>()
-    let i = from
-    loop {
-        if i >= parts.len() { break }
-        filters.push(parse_filter(parts[i]))
-        i = i + 1
-    }
-    filters
-}
 
 fn hex_digit(n: u8) -> u8 { if n < 10 { 48 + n } else { 55 + n } }
 
@@ -408,24 +629,45 @@ fn url_encode(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
+// ASCII base letter for a Latin-1 accented codepoint, 0 when none.
+fn slug_base(cp: u64) -> u8 {
+    if (cp >= 192 && cp <= 197) || (cp >= 224 && cp <= 229) { return 97 }
+    if cp == 198 || cp == 230 { return 97 }
+    if cp == 199 || cp == 231 { return 99 }
+    if (cp >= 200 && cp <= 203) || (cp >= 232 && cp <= 235) { return 101 }
+    if (cp >= 204 && cp <= 207) || (cp >= 236 && cp <= 239) { return 105 }
+    if cp == 208 || cp == 240 { return 100 }
+    if cp == 209 || cp == 241 { return 110 }
+    if (cp >= 210 && cp <= 214) || (cp >= 242 && cp <= 246) || cp == 216 || cp == 248 { return 111 }
+    if (cp >= 217 && cp <= 220) || (cp >= 249 && cp <= 252) { return 117 }
+    if cp == 221 || cp == 253 || cp == 255 { return 121 }
+    if cp == 222 || cp == 254 { return 116 }
+    if cp == 223 { return 115 }
+    0
+}
+
 fn slugify(s: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     let last_dash = true
     loop {
         if i >= s.len() { break }
-        let b = s.byte(i)
-        if b >= 65 && b <= 90 {
-            buf.push_byte(b + 32)
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        i = i + decoded.1
+        if cp >= 65 && cp <= 90 {
+            buf.push_byte((cp + 32).to_u8())
             last_dash = false
-        } else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
-            buf.push_byte(b)
+        } else if (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) {
+            buf.push_byte(cp.to_u8())
+            last_dash = false
+        } else if slug_base(cp) != 0 {
+            buf.push_byte(slug_base(cp))
             last_dash = false
         } else if !last_dash {
             buf.push_byte(45)
             last_dash = true
         }
-        i = i + 1
     }
     let out = buf.to_str() ?? "".clone()
     if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
@@ -437,47 +679,55 @@ fn title_case(s: str) -> str {
     let word_start = true
     loop {
         if i >= s.len() { break }
-        let b = s.byte(i)
-        if b >= 97 && b <= 122 {
-            buf.push_byte(if word_start { b - 32 } else { b })
-            word_start = false
-        } else if b >= 65 && b <= 90 {
-            buf.push_byte(if word_start { b } else { b + 32 })
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        i = i + decoded.1
+        let is_letter = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
+            (cp >= 192 && cp <= 255 && cp != 215 && cp != 247) || cp >= 256
+        if is_letter {
+            push_cp(mut buf, map_cp_case(cp, word_start))
             word_start = false
         } else {
-            buf.push_byte(b)
-            word_start = is_ws(b) || b == 45 || b == 95
+            push_cp(mut buf, cp)
+            word_start = cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 45 || cp == 95
         }
-        i = i + 1
     }
     buf.to_str() ?? s.clone()
 }
 
 fn truncate_str(s: str, n: u64, end: str) -> str {
-    // Jinja-compatible leeway: strings up to n + 5 stay whole.
-    if s.len() <= n + 5 { return s.clone() }
-    let cut = if n > end.len() { n - end.len() } else { n }
-    let cut = s.floor_char_boundary(cut)
+    // Jinja-compatible leeway: strings up to n + 5 characters stay whole.
+    if char_count(s) <= n + 5 { return s.clone() }
+    let end_chars = char_count(end)
+    let keep = if n > end_chars { n - end_chars } else { n }
+    // Byte offset just past the `keep`-th character.
+    let cut: u64 = 0
+    let seen: u64 = 0
+    loop {
+        if cut >= s.len() || seen >= keep { break }
+        let decoded = decode_cp(s, cut)
+        cut = cut + decoded.1
+        seen = seen + 1
+    }
     let head = s[0..cut]
-    let sp = find_opt(head, " ", 0)
-    let trimmed = if sp is .Some(_) {
-        let last = head.len()
+    let trimmed = head.trim_end()
+    let sp = find_opt(trimmed, " ", 0)
+    let word_cut = if sp is .Some(_) {
+        let last = trimmed.len()
         loop {
-            if last == 0 || head.byte(last - 1) == 32 { break }
+            if last == 0 || trimmed.byte(last - 1) == 32 { break }
             last = last - 1
         }
-        if last > 1 { head[0..last - 1].trim_end() } else { head.trim_end() }
-    } else { head.trim_end() }
-    "${trimmed}${end}"
+        if last > 1 { trimmed[0..last - 1].trim_end() } else { trimmed }
+    } else { trimmed }
+    "${word_cut}${end}"
 }
 
 fn number_format(v: Value, decimals: u64) -> str {
-    let x = match v {
-        .Int(n) => n.to_f64(),
-        .Float(f) => f,
-        .Text(s) => std.num.parse_f64(s.trim()) ?? 0.0,
-        _ => 0.0,
-    }
+    let x = to_number(v) ?? 0.0
+    if x != x { return "nan".clone() }
+    if x > 1.0e308 { return "inf".clone() }
+    if x < -1.0e308 { return "-inf".clone() }
     let neg = x < 0.0
     let ax = if neg { 0.0 - x } else { x }
     let scale: f64 = 1.0
@@ -556,8 +806,9 @@ fn json_into(mut buf: std.bytes.Bytes, v: Value) {
         .Null => buf.push_str("null"),
         .Bool(b) => buf.push_str(if b { "true" } else { "false" }),
         .Int(n) => buf.push_i64(n),
-        .Float(f) => buf.push_str("${f}"),
+        .Float(f) => buf.push_str(if f != f || f > 1.0e308 || f < -1.0e308 { "null" } else { "${f}" }),
         .Text(s) => json_escape_into(mut buf, s),
+        .Safe(s) => json_escape_into(mut buf, s),
         .List(xs) => {
             buf.push_byte(91)
             let i: u64 = 0
@@ -595,105 +846,299 @@ fn reverse_value(v: Value) -> Value {
             }
             .List(out)
         },
-        .Text(s) => {
-            // Reverse by character boundaries, so UTF-8 stays intact.
-            let bounds = Vec.new<u64>()
-            let i: u64 = 0
-            loop {
-                if i > s.len() { break }
-                if s.is_char_boundary(i) { bounds.push(i) }
-                i = i + 1
-            }
-            let buf = std.bytes.Bytes.with_capacity(s.len())
-            let j = bounds.len()
-            loop {
-                if j <= 1 { break }
-                buf.push_str(s[bounds[j - 2]..bounds[j - 1]])
-                j = j - 1
-            }
-            .Text(buf.to_str() ?? s.clone())
-        },
+        .Text(s) => .Text(reverse_text(s)),
+        .Safe(s) => .Safe(reverse_text(s)),
         _ => v.clone(),
     }
 }
 
-fn apply_filter(v: Value, filter: Filter) -> (Value, bool) {
-    // returns (value, raw)
+fn reverse_text(s: str) -> str {
+    let bounds = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i > s.len() { break }
+        if s.is_char_boundary(i) { bounds.push(i) }
+        i = i + 1
+    }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let j = bounds.len()
+    loop {
+        if j <= 1 { break }
+        buf.push_str(s[bounds[j - 2]..bounds[j - 1]])
+        j = j - 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn strip_tags(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let in_tag = false
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 60 { in_tag = true }
+        else if b == 62 { in_tag = false }
+        else if !in_tag { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn sort_values(xs: Vec<Value>) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    for x in xs { out.push(x.clone()) }
+    let i: u64 = 1
+    loop {
+        if i >= out.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if !compare("<", out[j], out[j - 1]) { break }
+            let tmp = out[j].clone()
+            out[j] = out[j - 1].clone()
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Evaluate a filter argument, or the fallback when the argument was
+// not written.
+fn filter_arg(e: Engine, mut env: Env, args: Vec<Expr>, index: u64, fallback: Value) -> Result<Value, str> {
+    if index >= args.len() { return .Ok(fallback.clone()) }
+    eval_expr(e, mut env, args[index])
+}
+
+// Apply one filter. Returns (value, raw); a safe input stays safe
+// through text transforms, matching Jinja Markup behaviour.
+fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
+    let was_safe = is_safe(v)
     match filter {
-        .Raw => (v.clone(), true),
-        .Escape => (.Text(escape_html(display(v))), true),
-        .Upper => (.Text(ascii_case(display(v), true)), false),
-        .Lower => (.Text(ascii_case(display(v), false)), false),
+        .Raw => .Ok((v.clone(), true)),
+        .Escape => {
+            if was_safe { return .Ok((v.clone(), true)) }
+            .Ok((.Safe(escape_html(display(v))), true))
+        },
+        .Upper => .Ok((text_or_safe(case_map(display(v), true), was_safe), was_safe)),
+        .Lower => .Ok((text_or_safe(case_map(display(v), false), was_safe), was_safe)),
         .Capitalize => {
             let s = display(v)
-            if s.is_empty() { return (v.clone(), false) }
-            (.Text("${ascii_case(s[0..1].clone(), true)}${ascii_case(s[1..s.len()].clone(), false)}"), false)
+            if s.is_empty() { return .Ok((v.clone(), was_safe)) }
+            let end = first_char_end(s)
+            let head = case_map(s[0..end].clone(), true)
+            let tail = case_map(s[end..s.len()].clone(), false)
+            .Ok((text_or_safe("${head}${tail}", was_safe), was_safe))
         },
-        .Title => (.Text(title_case(display(v))), false),
-        .Trim => (.Text(display(v).trim()), false),
+        .Title => .Ok((text_or_safe(title_case(display(v)), was_safe), was_safe)),
+        .Trim => .Ok((text_or_safe(display(v).trim(), was_safe), was_safe)),
         .Length => {
             let n = match v {
-                .Text(s) => s.len(),
+                .Text(s) => char_count(s),
+                .Safe(s) => char_count(s),
                 .List(xs) => xs.len(),
                 .Map(m) => m.len(),
                 _ => 0,
             }
-            (.Int(n.to_i64()), false)
+            .Ok((.Int(n.to_i64()), false))
         },
-        .Default(d) => if truthy(v) { (v.clone(), false) } else { (d.clone(), false) },
-        .Join(sep) => {
+        .Default(args) => {
+            if truthy(v) { return .Ok((v.clone(), was_safe)) }
+            let d = filter_arg(e, mut env, args, 0, .Text("".clone()))
+            if d is .Err(msg) { return .Err(msg.clone()) }
+            let value = match d { .Ok(x) => x, .Err(_) => Value.Null }
+            .Ok((value.clone(), is_safe(value)))
+        },
+        .Join(args) => {
+            let sep_r = filter_arg(e, mut env, args, 0, .Text(", ".clone()))
+            if sep_r is .Err(msg) { return .Err(msg.clone()) }
+            let sep = display(match sep_r { .Ok(x) => x, .Err(_) => Value.Null })
             let parts = Vec.new<str>()
             if v is .List(xs) { for x in xs { parts.push(display(x)) } }
-            (.Text(std.text.join(parts, sep)), false)
+            .Ok((.Text(std.text.join(parts, sep)), false))
         },
-        .Date(fmt) => {
-            let secs = match v { .Int(n) => n, _ => 0 }
-            (.Text(format_date(secs, fmt)), false)
+        .Date(args) => {
+            let fmt_r = filter_arg(e, mut env, args, 0, .Text("%Y-%m-%d".clone()))
+            if fmt_r is .Err(msg) { return .Err(msg.clone()) }
+            let fmt = display(match fmt_r { .Ok(x) => x, .Err(_) => Value.Null })
+            let secs = match v { .Int(n) => n, .Float(f) => f.to_i64(), _ => 0 }
+            .Ok((.Text(format_date(secs, fmt)), false))
         },
-        .Truncate(n, end) => (.Text(truncate_str(display(v), n, end)), false),
-        .UrlEncode => (.Text(url_encode(display(v))), false),
-        .Json => (.Text(json_encode(v)), true),
-        .Slugify => (.Text(slugify(display(v))), false),
-        .Number(d) => (.Text(number_format(v, d)), false),
-        .Replace(from, to) => {
-            if from.is_empty() { (v.clone(), false) }
-            else { (.Text(display(v).replace(from, to)), false) }
+        .Truncate(args) => {
+            let n_r = filter_arg(e, mut env, args, 0, .Int(255))
+            if n_r is .Err(msg) { return .Err(msg.clone()) }
+            let n_val = match n_r { .Ok(x) => x, .Err(_) => Value.Null }
+            let n = match n_val { .Int(x) => if x < 0 { 0 } else { x.to_u64() }, _ => 255 }
+            let end_r = filter_arg(e, mut env, args, 1, .Text("...".clone()))
+            if end_r is .Err(msg) { return .Err(msg.clone()) }
+            let end = display(match end_r { .Ok(x) => x, .Err(_) => Value.Null })
+            .Ok((text_or_safe(truncate_str(display(v), n, end), was_safe), was_safe))
+        },
+        .UrlEncode => .Ok((.Text(url_encode(display(v))), false)),
+        .Json => .Ok((.Safe(json_encode(v)), true)),
+        .Slugify => .Ok((.Text(slugify(display(v))), false)),
+        .Number(args) => {
+            let d_r = filter_arg(e, mut env, args, 0, .Int(0))
+            if d_r is .Err(msg) { return .Err(msg.clone()) }
+            let d_val = match d_r { .Ok(x) => x, .Err(_) => Value.Null }
+            let d = match d_val { .Int(x) => if x < 0 { 0 } else if x > 6 { 6 } else { x.to_u64() }, _ => 0 }
+            .Ok((.Text(number_format(v, d)), false))
+        },
+        .Replace(args) => {
+            let from_r = filter_arg(e, mut env, args, 0, .Text("".clone()))
+            if from_r is .Err(msg) { return .Err(msg.clone()) }
+            let from = display(match from_r { .Ok(x) => x, .Err(_) => Value.Null })
+            let to_r = filter_arg(e, mut env, args, 1, .Text("".clone()))
+            if to_r is .Err(msg) { return .Err(msg.clone()) }
+            let to = display(match to_r { .Ok(x) => x, .Err(_) => Value.Null })
+            if from.is_empty() { return .Ok((v.clone(), was_safe)) }
+            .Ok((text_or_safe(display(v).replace(from, to), was_safe), was_safe))
         },
         .First => match v {
-            .List(xs) => if xs.is_empty() { (.Null, false) } else { (xs[0].clone(), false) },
-            .Text(s) => {
-                if s.is_empty() { (.Null, false) }
-                else {
-                    let end: u64 = 1
-                    loop {
-                        if end >= s.len() || s.is_char_boundary(end) { break }
-                        end = end + 1
-                    }
-                    (.Text(s[0..end].clone()), false)
-                }
-            },
-            _ => (.Null, false),
+            .List(xs) => .Ok((if xs.is_empty() { .Null } else { xs[0].clone() }, false)),
+            .Text(s) => .Ok((first_char_value(s, false), false)),
+            .Safe(s) => .Ok((first_char_value(s, true), true)),
+            _ => .Ok((Value.Null, false)),
         },
         .Last => match v {
-            .List(xs) => if xs.is_empty() { (.Null, false) } else { (xs[xs.len() - 1].clone(), false) },
-            .Text(s) => {
-                if s.is_empty() { (.Null, false) }
-                else {
-                    let start = s.floor_char_boundary(s.len() - 1)
-                    (.Text(s[start..s.len()].clone()), false)
-                }
-            },
-            _ => (.Null, false),
+            .List(xs) => .Ok((if xs.is_empty() { .Null } else { xs[xs.len() - 1].clone() }, false)),
+            .Text(s) => .Ok((last_char_value(s, false), false)),
+            .Safe(s) => .Ok((last_char_value(s, true), true)),
+            _ => .Ok((Value.Null, false)),
         },
-        .Reverse => (reverse_value(v), false),
-        .Unknown => (v.clone(), false),
+        .Reverse => .Ok((reverse_value(v), was_safe)),
+        .Abs => match v {
+            .Int(n) => .Ok((.Int(if n < 0 { 0 - n } else { n }), false)),
+            .Float(f) => .Ok((.Float(if f < 0.0 { 0.0 - f } else { f }), false)),
+            _ => .Ok((.Int(0), false)),
+        },
+        .IntConv => {
+            let n = to_number(v) ?? 0.0
+            .Ok((.Int(n.to_i64()), false))
+        },
+        .FloatConv => .Ok((.Float(to_number(v) ?? 0.0), false)),
+        .StringConv => .Ok((.Text(display(v)), false)),
+        .ListConv => match v {
+            .List(_) => .Ok((v.clone(), false)),
+            .Text(s) => .Ok((.List(char_values(s)), false)),
+            .Safe(s) => .Ok((.List(char_values(s)), false)),
+            .Map(m) => {
+                let keys = Vec.new<Value>()
+                for k in sorted_keys(m) { keys.push(.Text(k.clone())) }
+                .Ok((.List(keys), false))
+            },
+            _ => .Ok((.List(Vec.new<Value>()), false)),
+        },
+        .Sort => match v {
+            .List(xs) => .Ok((.List(sort_values(xs)), false)),
+            _ => .Ok((v.clone(), was_safe)),
+        },
+        .Unique => match v {
+            .List(xs) => {
+                let out = Vec.new<Value>()
+                for x in xs {
+                    let seen = false
+                    for y in out { if value_eq(x, y) { seen = true } }
+                    if !seen { out.push(x.clone()) }
+                }
+                .Ok((.List(out), false))
+            },
+            _ => .Ok((v.clone(), was_safe)),
+        },
+        .Sum => match v {
+            .List(xs) => {
+                let total: f64 = 0.0
+                let all_int = true
+                for x in xs {
+                    total = total + (to_number(x) ?? 0.0)
+                    if x is .Float(_) { all_int = false }
+                }
+                if all_int { .Ok((.Int(total.to_i64()), false)) } else { .Ok((.Float(total), false)) }
+            },
+            _ => .Ok((.Int(0), false)),
+        },
+        .Min => .Ok((min_max_value(v, true), false)),
+        .Max => .Ok((min_max_value(v, false), false)),
+        .WordCount => {
+            let n: u64 = 0
+            for word in display(v).split(" ") {
+                if !word.trim().is_empty() { n = n + 1 }
+            }
+            .Ok((.Int(n.to_i64()), false))
+        },
+        .StripTags => .Ok((.Text(strip_tags(display(v))), false)),
+    }
+}
+
+fn text_or_safe(s: str, safe_flag: bool) -> Value {
+    if safe_flag { .Safe(s.clone()) } else { .Text(s.clone()) }
+}
+
+fn first_char_value(s: str, safe_flag: bool) -> Value {
+    if s.is_empty() { return .Null }
+    text_or_safe(s[0..first_char_end(s)].clone(), safe_flag)
+}
+
+fn last_char_value(s: str, safe_flag: bool) -> Value {
+    if s.is_empty() { return .Null }
+    let start = s.floor_char_boundary(s.len() - 1)
+    text_or_safe(s[start..s.len()].clone(), safe_flag)
+}
+
+fn char_values(s: str) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        out.push(.Text(s[i..i + decoded.1].clone()))
+        i = i + decoded.1
+    }
+    out
+}
+
+fn sorted_keys(m: Map<str, Value>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    m.for_each({ k, _v => keys.push(k.clone()) })
+    let i: u64 = 1
+    loop {
+        if i >= keys.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if keys[j] >= keys[j - 1] { break }
+            let tmp = keys[j].clone()
+            keys[j] = keys[j - 1].clone()
+            keys[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    keys
+}
+
+fn min_max_value(v: Value, want_min: bool) -> Value {
+    match v {
+        .List(xs) => {
+            if xs.is_empty() { return .Null }
+            let best = xs[0].clone()
+            for x in xs {
+                if want_min && compare("<", x, best) { best = x.clone() }
+                if !want_min && compare(">", x, best) { best = x.clone() }
+            }
+            best
+        },
+        _ => .Null,
     }
 }
 
 fn pad2(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 
 fn format_date(secs: i64, pat: str) -> str {
-    let days = secs / 86400
+    // Floor division so negative timestamps land on the right day.
+    let days = if secs >= 0 { secs / 86400 } else { 0 - ((0 - secs + 86399) / 86400) }
     let rem = secs - days * 86400
     let hh = rem / 3600
     let mm = (rem - hh * 3600) / 60
@@ -709,99 +1154,661 @@ fn format_date(secs: i64, pat: str) -> str {
     let d = doy - (153 * mp + 2) / 5 + 1
     let mo = if mp < 10 { mp + 3 } else { mp - 9 }
     let yr = if mo <= 2 { y + 1 } else { y }
-    let out = pat.replace("%Y", "${yr}")
-    out = out.replace("%m", pad2(mo))
-    out = out.replace("%d", pad2(d))
-    out = out.replace("%H", pad2(hh))
-    out = out.replace("%M", pad2(mm))
-    out = out.replace("%S", pad2(ss))
+    // Weekday: 1970-01-01 was a Thursday. 0 = Sunday.
+    let wd_raw = (days + 4) % 7
+    let wd = if wd_raw < 0 { wd_raw + 7 } else { wd_raw }
+    let month_short = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month_long = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let day_short = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let day_long = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let hour12_raw = hh % 12
+    let hour12 = if hour12_raw == 0 { 12 } else { hour12_raw }
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= pat.len() { break }
+        if pat.byte(i) == 37 && i + 1 < pat.len() {
+            let code = pat.byte(i + 1)
+            if code == 37 { out.push("%") }
+            else if code == 89 { out.push("${yr}") }
+            else if code == 121 { out.push(pad2(yr % 100)) }
+            else if code == 109 { out.push(pad2(mo)) }
+            else if code == 100 { out.push(pad2(d)) }
+            else if code == 101 { out.push("${d}") }
+            else if code == 72 { out.push(pad2(hh)) }
+            else if code == 73 { out.push(pad2(hour12)) }
+            else if code == 77 { out.push(pad2(mm)) }
+            else if code == 83 { out.push(pad2(ss)) }
+            else if code == 112 { out.push(if hh < 12 { "AM" } else { "PM" }) }
+            else if code == 98 || code == 104 { out.push(month_short[(mo - 1).to_u64()]) }
+            else if code == 66 { out.push(month_long[(mo - 1).to_u64()]) }
+            else if code == 97 { out.push(day_short[wd.to_u64()]) }
+            else if code == 65 { out.push(day_long[wd.to_u64()]) }
+            else if code == 106 { out.push("${doy_of_year(yr, mo, d)}") }
+            else { out.push(pat[i..i + 2]) }
+            i = i + 2
+        } else {
+            out.push(pat[i..i + 1])
+            i = i + 1
+        }
+    }
     out
+}
+
+fn doy_of_year(yr: i64, mo: i64, d: i64) -> i64 {
+    let leap = (yr % 4 == 0 && yr % 100 != 0) || yr % 400 == 0
+    let lengths = [31i64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let total: i64 = 0
+    let i: i64 = 1
+    loop {
+        if i >= mo { break }
+        total = total + lengths[(i - 1).to_u64()]
+        if i == 2 && leap { total = total + 1 }
+        i = i + 1
+    }
+    total + d
 }
 
 // ---------- expression parsing (once, at compile time) ----------
 
-fn is_call_shape(e: str) -> bool {
-    let open = find_opt(e, "(", 0)
-    if open is .None { return false }
-    if !e.ends_with(")") { return false }
-    is_ident(e[0..open ?? 0].trim())
+struct ExprParser {
+    src: str
+    pos: u64
+    failed: bool
+    message: str
+    depth: u64
 }
 
-fn parse_expr(expr: str) -> Expr {
-    let e = expr.trim()
-    if is_call_shape(e) { return parse_operand(e) }
-    if e.len() >= 2 && (e.starts_with("\"") || e.starts_with("'")) { return parse_operand(e) }
-    if e.contains(" or ") {
-        let parts = Vec.new<Expr>()
-        for part in e.split(" or ") { parts.push(parse_expr(part)) }
-        return .Or(parts)
+fn parse_expr(text: str) -> Result<Expr, str> {
+    let p = ExprParser { src: text.clone(), pos: 0, failed: false, message: "".clone(), depth: 0 }
+    let expr = expr_ternary(mut p)
+    expr_skip_ws(mut p)
+    if p.failed {
+        return .Err(if p.message.is_empty() { "bad expression: ${text}" } else { p.message.clone() })
     }
-    if e.contains(" and ") {
-        let parts = Vec.new<Expr>()
-        for part in e.split(" and ") { parts.push(parse_expr(part)) }
-        return .And(parts)
+    if p.pos < p.src.len() {
+        return .Err("bad expression: ${text}")
     }
-    if e.starts_with("not ") {
+    .Ok(expr)
+}
+
+fn expr_skip_ws(mut p: ExprParser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        if is_ws(p.src.byte(p.pos)) { p.pos = p.pos + 1 } else { break }
+    }
+}
+
+fn expr_peek(mut p: ExprParser) -> u8 {
+    expr_skip_ws(mut p)
+    if p.pos >= p.src.len() { 0 } else { p.src.byte(p.pos) }
+}
+
+// Consume a keyword when it stands alone (not a prefix of a longer name).
+fn expr_eat_word(mut p: ExprParser, word: str) -> bool {
+    expr_skip_ws(mut p)
+    if p.pos + word.len() > p.src.len() { return false }
+    if !p.src.is_char_boundary(p.pos + word.len()) { return false }
+    if p.src[p.pos..p.pos + word.len()] != word { return false }
+    let after = p.pos + word.len()
+    if after < p.src.len() && is_ident_char(p.src.byte(after)) { return false }
+    p.pos = after
+    true
+}
+
+fn expr_eat(mut p: ExprParser, text: str) -> bool {
+    expr_skip_ws(mut p)
+    if p.pos + text.len() > p.src.len() { return false }
+    if !p.src.is_char_boundary(p.pos + text.len()) { return false }
+    if p.src[p.pos..p.pos + text.len()] != text { return false }
+    p.pos = p.pos + text.len()
+    true
+}
+
+fn expr_ternary(mut p: ExprParser) -> Expr {
+    let value = expr_or(mut p)
+    if expr_eat_word(mut p, "if") {
+        let cond = expr_or(mut p)
+        if !expr_eat_word(mut p, "else") {
+            p.failed = true
+            p.message = "expected else in conditional expression".clone()
+            return value
+        }
+        let other = expr_ternary(mut p)
+        let parts = Vec.new<Expr>()
+        parts.push(value)
+        parts.push(cond)
+        parts.push(other)
+        return .Bin("?:".clone(), parts)
+    }
+    value
+}
+
+fn expr_or(mut p: ExprParser) -> Expr {
+    let first = expr_and(mut p)
+    if !expr_eat_word(mut p, "or") { return first }
+    let parts = Vec.new<Expr>()
+    parts.push(first)
+    loop {
+        parts.push(expr_and(mut p))
+        if !expr_eat_word(mut p, "or") { break }
+    }
+    .Or(parts)
+}
+
+fn expr_and(mut p: ExprParser) -> Expr {
+    let first = expr_not(mut p)
+    if !expr_eat_word(mut p, "and") { return first }
+    let parts = Vec.new<Expr>()
+    parts.push(first)
+    loop {
+        parts.push(expr_not(mut p))
+        if !expr_eat_word(mut p, "and") { break }
+    }
+    .And(parts)
+}
+
+fn expr_not(mut p: ExprParser) -> Expr {
+    if expr_eat_word(mut p, "not") {
+        // "not in" is handled by the comparison level, but a leading
+        // not here binds to the whole comparison: not a in b.
         let inner = Vec.new<Expr>()
-        inner.push(parse_expr(e[4..e.len()]))
+        inner.push(expr_not(mut p))
         return .Not(inner)
     }
-    for op in ["==", "!=", ">=", "<=", ">", "<"] {
-        if e.contains(op) {
-            let sides = e.split(op)
-            if sides.len() == 2 {
-                let pair = Vec.new<Expr>()
-                pair.push(parse_operand(sides[0]))
-                pair.push(parse_operand(sides[1]))
-                return .Cmp(op.clone(), pair)
-            }
-        }
-    }
-    parse_operand(e)
+    expr_comparison(mut p)
 }
 
-fn parse_operand(tok: str) -> Expr {
-    let t = tok.trim()
-    if t == "true" { return .Lit(.Bool(true)) }
-    if t == "false" { return .Lit(.Bool(false)) }
-    if t == "null" || t == "none" { return .Lit(.Null) }
-    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
-        return .Lit(.Text(t[1..t.len() - 1].clone()))
-    }
-    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
-        return .Lit(.Text(t[1..t.len() - 1].clone()))
-    }
-    if is_call_shape(t) {
-        let open = find_opt(t, "(", 0) ?? 0
-        let name = t[0..open].trim()
-        let args = Vec.new<(str, Expr)>()
-        let inner = t[open + 1..t.len() - 1].trim()
-        if !inner.is_empty() {
-            for arg in split_top(inner, 44) {
-                let a = arg.trim()
-                let eq = find_opt(a, "=", 0)
-                let kw = match eq {
-                    .Some(eq_idx) => {
-                        let lhs = a[0..eq_idx].trim()
-                        if is_ident(lhs) && !a[eq_idx..a.len()].starts_with("==") { lhs } else { "".clone() }
-                    },
-                    .None => "".clone(),
-                }
-                if kw.is_empty() {
-                    args.push(("".clone(), parse_expr(a)))
-                } else {
-                    args.push((kw, parse_expr(a[(eq ?? 0) + 1..a.len()])))
-                }
+fn expr_comparison(mut p: ExprParser) -> Expr {
+    let first = expr_additive(mut p)
+    let operands = Vec.new<Expr>()
+    let ops = Vec.new<str>()
+    operands.push(first.clone())
+    loop {
+        let op = "".clone()
+        if expr_eat(mut p, "==") { op = "==".clone() }
+        else if expr_eat(mut p, "!=") { op = "!=".clone() }
+        else if expr_eat(mut p, ">=") { op = ">=".clone() }
+        else if expr_eat(mut p, "<=") { op = "<=".clone() }
+        else if expr_eat_word(mut p, "is") {
+            let negated = expr_eat_word(mut p, "not")
+            if expr_eat_word(mut p, "defined") {
+                let inner = Vec.new<Expr>()
+                inner.push(operands[operands.len() - 1].clone())
+                let defined = Expr.Defined(inner, negated)
+                if operands.len() == 1 && ops.is_empty() { return defined }
+                operands[operands.len() - 1] = defined
+                continue
+            }
+            if expr_eat_word(mut p, "none") {
+                op = if negated { "!=".clone() } else { "==".clone() }
+                operands.push(.Lit(.Null))
+                ops.push(op)
+                continue
+            }
+            if expr_eat_word(mut p, "odd") || expr_eat_word(mut p, "even") {
+                p.failed = true
+                p.message = "is odd/even tests are not supported".clone()
+                return first
+            }
+            p.failed = true
+            p.message = "unknown test after is".clone()
+            return first
+        }
+        else if expr_eat_word(mut p, "not") {
+            if expr_eat_word(mut p, "in") {
+                op = "not in".clone()
+            } else {
+                p.failed = true
+                p.message = "expected in after not".clone()
+                return first
             }
         }
-        return .Call(name, args)
+        else if expr_eat_word(mut p, "in") { op = "in".clone() }
+        else if expr_peek(mut p) == 62 { p.pos = p.pos + 1
+            op = ">".clone() }
+        else if expr_peek(mut p) == 60 { p.pos = p.pos + 1
+            op = "<".clone() }
+        if op.is_empty() { break }
+        ops.push(op)
+        operands.push(expr_additive(mut p))
     }
-    let n = std.num.parse_i64(t) ?? 0
-    if "${n}" == t { return .Lit(.Int(n)) }
-    let parts = Vec.new<str>()
-    for p in t.split(".") { parts.push(p.trim()) }
-    .Path(parts)
+    if ops.is_empty() { return first }
+    if ops.len() == 1 {
+        let pair = Vec.new<Expr>()
+        pair.push(operands[0].clone())
+        pair.push(operands[1].clone())
+        return .Cmp(ops[0].clone(), pair)
+    }
+    // Chained comparison: 1 < n < 10 means (1 < n) and (n < 10).
+    let parts = Vec.new<Expr>()
+    let i: u64 = 0
+    loop {
+        if i >= ops.len() { break }
+        let pair = Vec.new<Expr>()
+        pair.push(operands[i].clone())
+        pair.push(operands[i + 1].clone())
+        parts.push(.Cmp(ops[i].clone(), pair))
+        i = i + 1
+    }
+    .And(parts)
 }
+
+fn expr_additive(mut p: ExprParser) -> Expr {
+    let value = expr_multiplicative(mut p)
+    loop {
+        let b = expr_peek(mut p)
+        if b == 43 || b == 45 || b == 126 {
+            p.pos = p.pos + 1
+            let op = if b == 43 { "+" } else if b == 45 { "-" } else { "~" }
+            let parts = Vec.new<Expr>()
+            parts.push(value)
+            parts.push(expr_multiplicative(mut p))
+            value = .Bin(op.clone(), parts)
+        } else {
+            break
+        }
+    }
+    value
+}
+
+fn expr_multiplicative(mut p: ExprParser) -> Expr {
+    let value = expr_unary(mut p)
+    loop {
+        let op = "".clone()
+        if expr_eat(mut p, "//") { op = "//".clone() }
+        else if expr_eat(mut p, "**") { op = "**".clone() }
+        else {
+            let b = expr_peek(mut p)
+            if b == 42 || b == 47 || b == 37 {
+                p.pos = p.pos + 1
+                op = if b == 42 { "*".clone() } else if b == 47 { "/".clone() } else { "%".clone() }
+            }
+        }
+        if op.is_empty() { break }
+        let parts = Vec.new<Expr>()
+        parts.push(value)
+        parts.push(expr_unary(mut p))
+        value = .Bin(op, parts)
+    }
+    value
+}
+
+fn expr_unary(mut p: ExprParser) -> Expr {
+    let b = expr_peek(mut p)
+    if b == 45 {
+        p.pos = p.pos + 1
+        // Fold a negative numeric literal so -1 | date(...) filters
+        // the number, not the other way round.
+        let next = expr_peek(mut p)
+        if next >= 48 && next <= 57 {
+            let number = expr_number(mut p)
+            let negated = match number {
+                .Lit(.Int(n)) => Expr.Lit(Value.Int(0 - n)),
+                .Lit(.Float(f)) => Expr.Lit(Value.Float(0.0 - f)),
+                _ => number.clone(),
+            }
+            return expr_postfix_value(mut p, move negated)
+        }
+        let parts = Vec.new<Expr>()
+        parts.push(.Lit(.Int(0)))
+        parts.push(expr_unary(mut p))
+        return .Bin("-".clone(), parts)
+    }
+    if b == 43 {
+        p.pos = p.pos + 1
+        return expr_unary(mut p)
+    }
+    expr_postfix(mut p)
+}
+
+// Primary plus any |filter chain; filters bind tightest.
+fn expr_postfix(mut p: ExprParser) -> Expr {
+    let value = expr_primary(mut p)
+    expr_postfix_value(mut p, move value)
+}
+
+fn expr_postfix_value(mut p: ExprParser, move start: Expr) -> Expr {
+    let value = start
+    let filters = Vec.new<Filter>()
+    loop {
+        expr_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 124 { break }
+        p.pos = p.pos + 1
+        let filter = expr_filter(mut p)
+        if p.failed { return value }
+        filters.push(filter)
+    }
+    if filters.is_empty() { return value }
+    let inner = Vec.new<Expr>()
+    inner.push(value)
+    .Filtered(inner, filters)
+}
+
+fn expr_filter(mut p: ExprParser) -> Filter {
+    expr_skip_ws(mut p)
+    let name = expr_ident(mut p)
+    if name.is_empty() {
+        p.failed = true
+        p.message = "expected filter name after |".clone()
+        return .Raw
+    }
+    let args = Vec.new<Expr>()
+    if expr_peek(mut p) == 40 {
+        p.pos = p.pos + 1
+        if expr_peek(mut p) != 41 {
+            loop {
+                args.push(expr_ternary(mut p))
+                if expr_peek(mut p) == 44 {
+                    p.pos = p.pos + 1
+                    continue
+                }
+                break
+            }
+        }
+        if expr_peek(mut p) != 41 {
+            p.failed = true
+            p.message = "unclosed filter arguments".clone()
+            return .Raw
+        }
+        p.pos = p.pos + 1
+    }
+    let known = filter_by_name(name, args)
+    match known {
+        .Some(f) => f,
+        .None => {
+            p.failed = true
+            p.message = "unknown filter: ${name}"
+            .Raw
+        },
+    }
+}
+
+fn filter_by_name(name: str, args: Vec<Expr>) -> Option<Filter> {
+    if name == "raw" || name == "safe" { return .Some(.Raw) }
+    if name == "escape" || name == "e" { return .Some(.Escape) }
+    if name == "upper" { return .Some(.Upper) }
+    if name == "lower" { return .Some(.Lower) }
+    if name == "capitalize" { return .Some(.Capitalize) }
+    if name == "title" { return .Some(.Title) }
+    if name == "trim" { return .Some(.Trim) }
+    if name == "length" || name == "len" || name == "count" { return .Some(.Length) }
+    if name == "urlencode" { return .Some(.UrlEncode) }
+    if name == "json" || name == "tojson" { return .Some(.Json) }
+    if name == "slugify" { return .Some(.Slugify) }
+    if name == "first" { return .Some(.First) }
+    if name == "last" { return .Some(.Last) }
+    if name == "reverse" { return .Some(.Reverse) }
+    if name == "default" || name == "d" { return .Some(.Default(args.clone())) }
+    if name == "join" { return .Some(.Join(args.clone())) }
+    if name == "date" { return .Some(.Date(args.clone())) }
+    if name == "truncate" { return .Some(.Truncate(args.clone())) }
+    if name == "number" { return .Some(.Number(args.clone())) }
+    if name == "replace" { return .Some(.Replace(args.clone())) }
+    if name == "abs" { return .Some(.Abs) }
+    if name == "int" { return .Some(.IntConv) }
+    if name == "float" { return .Some(.FloatConv) }
+    if name == "string" { return .Some(.StringConv) }
+    if name == "list" { return .Some(.ListConv) }
+    if name == "sort" { return .Some(.Sort) }
+    if name == "unique" { return .Some(.Unique) }
+    if name == "sum" { return .Some(.Sum) }
+    if name == "min" { return .Some(.Min) }
+    if name == "max" { return .Some(.Max) }
+    if name == "wordcount" { return .Some(.WordCount) }
+    if name == "striptags" { return .Some(.StripTags) }
+    .None
+}
+
+// Parse a bare filter chain as written in {% filter upper|lower %}
+// or {% set x | upper %}...{% endset %}.
+fn parse_filter_chain(text: str) -> Result<Vec<Filter>, str> {
+    let p = ExprParser { src: text.clone(), pos: 0, failed: false, message: "".clone(), depth: 0 }
+    let filters = Vec.new<Filter>()
+    filters.push(expr_filter(mut p))
+    loop {
+        expr_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 124 { break }
+        p.pos = p.pos + 1
+        filters.push(expr_filter(mut p))
+    }
+    expr_skip_ws(mut p)
+    if p.failed {
+        return .Err(if p.message.is_empty() { "bad filter: ${text}" } else { p.message.clone() })
+    }
+    if p.pos < p.src.len() { return .Err("bad filter: ${text}") }
+    .Ok(filters)
+}
+
+fn expr_ident(mut p: ExprParser) -> str {
+    expr_skip_ws(mut p)
+    let start = p.pos
+    loop {
+        if p.pos >= p.src.len() { break }
+        if !is_ident_char(p.src.byte(p.pos)) { break }
+        p.pos = p.pos + 1
+    }
+    if p.pos == start { return "".clone() }
+    p.src[start..p.pos].clone()
+}
+
+fn expr_primary(mut p: ExprParser) -> Expr {
+    p.depth = p.depth + 1
+    if p.depth > 200 {
+        p.failed = true
+        p.message = "expression nested too deep".clone()
+        return .Lit(.Null)
+    }
+    let result = expr_primary_inner(mut p)
+    p.depth = p.depth - 1
+    result
+}
+
+fn expr_primary_inner(mut p: ExprParser) -> Expr {
+    let b = expr_peek(mut p)
+    if b == 40 {
+        p.pos = p.pos + 1
+        let value = expr_ternary(mut p)
+        if expr_peek(mut p) != 41 {
+            p.failed = true
+            p.message = "unclosed parenthesis in expression".clone()
+            return value
+        }
+        p.pos = p.pos + 1
+        return value
+    }
+    if b == 91 {
+        p.pos = p.pos + 1
+        let items = Vec.new<Expr>()
+        if expr_peek(mut p) != 93 {
+            loop {
+                items.push(expr_ternary(mut p))
+                if expr_peek(mut p) == 44 {
+                    p.pos = p.pos + 1
+                    continue
+                }
+                break
+            }
+        }
+        if expr_peek(mut p) != 93 {
+            p.failed = true
+            p.message = "unclosed list literal".clone()
+            return .ListLit(items)
+        }
+        p.pos = p.pos + 1
+        return .ListLit(items)
+    }
+    if b == 34 || b == 39 {
+        return .Lit(.Text(expr_string(mut p)))
+    }
+    if b >= 48 && b <= 57 {
+        return expr_number(mut p)
+    }
+    if is_ident_start(b) {
+        let name = expr_ident(mut p)
+        if name == "true" { return .Lit(.Bool(true)) }
+        if name == "false" { return .Lit(.Bool(false)) }
+        if name == "null" || name == "none" || name == "None" { return .Lit(.Null) }
+        // Dotted path, possibly ending in a call: user.name,
+        // items.0, m.badge(...), loop.cycle(...).
+        let parts = Vec.new<str>()
+        parts.push(name)
+        loop {
+            let save = p.pos
+            expr_skip_ws(mut p)
+            if p.pos < p.src.len() && p.src.byte(p.pos) == 46 {
+                // A dot followed by a digit or a name continues the
+                // path; anything else ends it.
+                let after = p.pos + 1
+                if after < p.src.len() && (is_ident_start(p.src.byte(after)) || (p.src.byte(after) >= 48 && p.src.byte(after) <= 57)) {
+                    p.pos = after
+                    let segment = expr_ident(mut p)
+                    if segment.is_empty() {
+                        // Numeric segment such as items.0
+                        let start = p.pos
+                        loop {
+                            if p.pos >= p.src.len() { break }
+                            let d = p.src.byte(p.pos)
+                            if d < 48 || d > 57 { break }
+                            p.pos = p.pos + 1
+                        }
+                        parts.push(p.src[start..p.pos].clone())
+                    } else {
+                        parts.push(segment)
+                    }
+                    continue
+                }
+            }
+            p.pos = save
+            break
+        }
+        // Bracket indexing: items[0], user["name"].
+        loop {
+            let save = p.pos
+            expr_skip_ws(mut p)
+            if p.pos < p.src.len() && p.src.byte(p.pos) == 91 {
+                p.pos = p.pos + 1
+                let key = expr_ternary(mut p)
+                if expr_peek(mut p) != 93 {
+                    p.failed = true
+                    p.message = "unclosed index bracket".clone()
+                    return .Path(parts)
+                }
+                p.pos = p.pos + 1
+                match key {
+                    .Lit(v) => parts.push(display(v)),
+                    _ => {
+                        p.failed = true
+                        p.message = "index must be a literal".clone()
+                        return .Path(parts)
+                    },
+                }
+                continue
+            }
+            p.pos = save
+            break
+        }
+        if expr_peek(mut p) == 40 {
+            p.pos = p.pos + 1
+            let args = Vec.new<(str, Expr)>()
+            if expr_peek(mut p) != 41 {
+                loop {
+                    args.push(expr_call_arg(mut p))
+                    if expr_peek(mut p) == 44 {
+                        p.pos = p.pos + 1
+                        continue
+                    }
+                    break
+                }
+            }
+            if expr_peek(mut p) != 41 {
+                p.failed = true
+                p.message = "unclosed call arguments".clone()
+                return .Path(parts)
+            }
+            p.pos = p.pos + 1
+            return .Call(std.text.join(parts, "."), args)
+        }
+        return .Path(parts)
+    }
+    p.failed = true
+    p.message = "unexpected character in expression".clone()
+    if p.pos < p.src.len() { p.pos = p.pos + 1 }
+    .Lit(.Null)
+}
+
+fn expr_call_arg(mut p: ExprParser) -> (str, Expr) {
+    // Keyword argument: name = expr (but not name == expr).
+    let save = p.pos
+    expr_skip_ws(mut p)
+    if p.pos < p.src.len() && is_ident_start(p.src.byte(p.pos)) {
+        let name = expr_ident(mut p)
+        expr_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 61 &&
+            !(p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 61) {
+            p.pos = p.pos + 1
+            return (name, expr_ternary(mut p))
+        }
+    }
+    p.pos = save
+    ("".clone(), expr_ternary(mut p))
+}
+
+fn expr_string(mut p: ExprParser) -> str {
+    expr_skip_ws(mut p)
+    let quote = p.src.byte(p.pos)
+    p.pos = p.pos + 1
+    let start = p.pos
+    loop {
+        if p.pos >= p.src.len() {
+            p.failed = true
+            p.message = "unterminated string in expression".clone()
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == 92 {
+            p.pos = p.pos + 2
+            continue
+        }
+        if b == quote { break }
+        p.pos = p.pos + 1
+    }
+    let raw = p.src[start..p.pos].clone()
+    if p.pos < p.src.len() { p.pos = p.pos + 1 }
+    decode_escapes(raw)
+}
+
+fn expr_number(mut p: ExprParser) -> Expr {
+    expr_skip_ws(mut p)
+    let start = p.pos
+    let is_float = false
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b >= 48 && b <= 57 {
+            p.pos = p.pos + 1
+        } else if b == 46 && p.pos + 1 < p.src.len() &&
+            p.src.byte(p.pos + 1) >= 48 && p.src.byte(p.pos + 1) <= 57 {
+            is_float = true
+            p.pos = p.pos + 1
+        } else if (b == 101 || b == 69) && p.pos > start {
+            is_float = true
+            p.pos = p.pos + 1
+            if p.pos < p.src.len() && (p.src.byte(p.pos) == 43 || p.src.byte(p.pos) == 45) {
+                p.pos = p.pos + 1
+            }
+        } else {
+            break
+        }
+    }
+    let text = p.src[start..p.pos].clone()
+    if is_float {
+        return .Lit(.Float(std.num.parse_f64(text) ?? 0.0))
+    }
+    .Lit(.Int(std.num.parse_i64(text) ?? 0))
+}
+
+// ---------- expression evaluation ----------
 
 fn walk_path(cur: Value, parts: Vec<str>, j: u64) -> Option<view Value> from { cur } {
     if j >= parts.len() { return .Some(cur) }
@@ -837,103 +1844,476 @@ fn walk_path(cur: Value, parts: Vec<str>, j: u64) -> Option<view Value> from { c
 }
 
 // Borrowed path resolution: no clone of intermediate maps/lists.
-fn resolve_path(context: Map<str, Value>, locals: Vec<(str, Value)>, parts: Vec<str>) -> Option<view Value> from { context, locals } {
+fn resolve_path(mut env: Env, parts: Vec<str>) -> Option<Value> {
     if parts.is_empty() { return .None }
-    let i = locals.len()
+    let i = env.locals.len()
     loop {
         if i == 0 { break }
         i = i - 1
-        if locals[i].0 == parts[0] { return walk_path(locals[i].1, parts, 1) }
+        if env.locals[i].0 == parts[0] {
+            let r = walk_path(env.locals[i].1, parts, 1)
+            return match r { .Some(v) => .Some(v.to_owned()), .None => .None }
+        }
     }
-    match context.get_view(parts[0]) {
-        .Some(v) => walk_path(v, parts, 1),
+    match env.context.get_view(parts[0]) {
+        .Some(v) => {
+            let r = walk_path(v, parts, 1)
+            match r { .Some(x) => .Some(x.to_owned()), .None => .None }
+        },
         .None => .None,
     }
 }
 
-fn loop_value(loops: Vec<(u64, u64)>, parts: Vec<str>) -> Option<Value> {
-    if loops.is_empty() || parts.len() < 2 { return .None }
-    let top = loops[loops.len() - 1]
-    let idx = top.0
-    let len = top.1
+fn loop_value(mut env: Env, parts: Vec<str>) -> Option<Value> {
+    if env.loops.is_empty() || parts.len() < 2 { return .None }
+    let top = env.loops[env.loops.len() - 1].clone()
     let field = parts[1]
-    if field == "index" { return .Some(.Int((idx + 1).to_i64())) }
-    if field == "index0" { return .Some(.Int(idx.to_i64())) }
-    if field == "revindex" { return .Some(.Int((len - idx).to_i64())) }
-    if field == "revindex0" { return .Some(.Int((len - idx - 1).to_i64())) }
-    if field == "first" { return .Some(.Bool(idx == 0)) }
-    if field == "last" { return .Some(.Bool(idx + 1 == len)) }
-    if field == "length" { return .Some(.Int(len.to_i64())) }
+    if field == "index" { return .Some(.Int((top.index + 1).to_i64())) }
+    if field == "index0" { return .Some(.Int(top.index.to_i64())) }
+    if field == "revindex" { return .Some(.Int((top.len - top.index).to_i64())) }
+    if field == "revindex0" { return .Some(.Int((top.len - top.index - 1).to_i64())) }
+    if field == "first" { return .Some(.Bool(top.index == 0)) }
+    if field == "last" { return .Some(.Bool(top.index + 1 == top.len)) }
+    if field == "length" { return .Some(.Int(top.len.to_i64())) }
+    if field == "depth" { return .Some(.Int(env.loops.len().to_i64())) }
+    if field == "depth0" { return .Some(.Int((env.loops.len() - 1).to_i64())) }
+    if field == "previtem" {
+        if top.index == 0 { return .Some(.Null) }
+        return .Some(top.items[top.index - 1].clone())
+    }
+    if field == "nextitem" {
+        if top.index + 1 >= top.len { return .Some(.Null) }
+        return .Some(top.items[top.index + 1].clone())
+    }
     .None
 }
 
-fn eval_expr(context: Map<str, Value>, locals: Vec<(str, Value)>, loops: Vec<(u64, u64)>, expr: Expr) -> Value {
+fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
     match expr {
-        .Lit(v) => v.clone(),
+        .Lit(v) => .Ok(v.clone()),
         .Path(parts) => {
             if !parts.is_empty() && parts[0] == "loop" {
-                let lv = loop_value(loops, parts)
-                if lv is .Some(v) { return v }
+                let lv = loop_value(mut env, parts)
+                if lv is .Some(v) { return .Ok(v.clone()) }
             }
-            let r = resolve_path(context, locals, parts)
-            let resolved: Value = match r { .Some(v) => v.to_owned(), .None => Value.Null }
-            resolved
+            .Ok(resolve_path(mut env, parts) ?? .Null)
         },
-        .Not(inner) => .Bool(!truthy(eval_expr(context, locals, loops, inner[0]))),
+        .Not(inner) => {
+            let v = eval_expr(e, mut env, inner[0])
+            if v is .Err(msg) { return .Err(msg.clone()) }
+            .Ok(.Bool(!truthy(match v { .Ok(x) => x, .Err(_) => Value.Null })))
+        },
         .And(parts) => {
             for part in parts {
-                if !truthy(eval_expr(context, locals, loops, part)) { return .Bool(false) }
+                let v = eval_expr(e, mut env, part)
+                if v is .Err(msg) { return .Err(msg.clone()) }
+                if !truthy(match v { .Ok(x) => x, .Err(_) => Value.Null }) { return .Ok(.Bool(false)) }
             }
-            .Bool(true)
+            .Ok(.Bool(true))
         },
         .Or(parts) => {
             for part in parts {
-                if truthy(eval_expr(context, locals, loops, part)) { return .Bool(true) }
+                let v = eval_expr(e, mut env, part)
+                if v is .Err(msg) { return .Err(msg.clone()) }
+                if truthy(match v { .Ok(x) => x, .Err(_) => Value.Null }) { return .Ok(.Bool(true)) }
             }
-            .Bool(false)
+            .Ok(.Bool(false))
         },
-        .Cmp(op, pair) => .Bool(compare(op, eval_expr(context, locals, loops, pair[0]), eval_expr(context, locals, loops, pair[1]))),
-        // Macro calls render in output position; elsewhere they are null.
-        .Call(_, _) => .Null,
-    }
-}
-
-fn eval_filtered(context: Map<str, Value>, locals: Vec<(str, Value)>, loops: Vec<(u64, u64)>, expr: Expr, filters: Vec<Filter>) -> (Value, bool) {
-    let v = eval_expr(context, locals, loops, expr)
-    let raw = false
-    for f in filters {
-        let r = apply_filter(v, f)
-        v = r.0
-        if r.1 { raw = true }
-    }
-    (v, raw)
-}
-
-fn eval_output(context: Map<str, Value>, locals: Vec<(str, Value)>, loops: Vec<(u64, u64)>, expr: Expr, filters: Vec<Filter>, mut out: std.bytes.Bytes) {
-    if filters.is_empty() {
-        // Fast path: borrow the value, write it in place.
-        match expr {
-            .Path(parts) => {
-                if !parts.is_empty() && parts[0] == "loop" {
-                    let lv = loop_value(loops, parts)
-                    if lv is .Some(v) {
-                        write_value(mut out, v, false)
-                        return
+        .Cmp(op, pair) => {
+            let a = eval_expr(e, mut env, pair[0])
+            if a is .Err(msg) { return .Err(msg.clone()) }
+            let b = eval_expr(e, mut env, pair[1])
+            if b is .Err(msg) { return .Err(msg.clone()) }
+            .Ok(.Bool(compare(op, match a { .Ok(x) => x, .Err(_) => Value.Null }, match b { .Ok(x) => x, .Err(_) => Value.Null })))
+        },
+        .Bin(op, parts) => eval_bin(e, mut env, op, parts),
+        .Defined(inner, negated) => {
+            let defined = match inner[0] {
+                .Path(parts) => {
+                    if !parts.is_empty() && parts[0] == "loop" {
+                        loop_value(mut env, parts).is_some()
+                    } else {
+                        resolve_path(mut env, parts).is_some()
                     }
-                }
-                let r = resolve_path(context, locals, parts)
-                if r is .Some(v) { write_value(mut out, v, false) }
-                return
-            },
-            .Lit(v) => {
-                write_value(mut out, v, false)
-                return
-            },
-            _ => {},
+                },
+                _ => {
+                    let v = eval_expr(e, mut env, inner[0])
+                    if v is .Err(msg) { return .Err(msg.clone()) }
+                    match v { .Ok(x) => !matches_null(x), .Err(_) => false }
+                },
+            }
+            .Ok(.Bool(if negated { !defined } else { defined }))
+        },
+        .ListLit(items) => {
+            let out = Vec.new<Value>()
+            for item in items {
+                let v = eval_expr(e, mut env, item)
+                if v is .Err(msg) { return .Err(msg.clone()) }
+                out.push((match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
+            }
+            .Ok(.List(out))
+        },
+        .Filtered(inner, filters) => {
+            let r = eval_filtered(e, mut env, inner[0], filters)
+            if r is .Err(msg) { return .Err(msg.clone()) }
+            let pair = match r { .Ok(x) => x, .Err(_) => (Value.Null, false) }
+            if pair.1 && !is_safe(pair.0) {
+                return .Ok(.Safe(display(pair.0)))
+            }
+            .Ok(pair.0.clone())
+        },
+        .Call(name, args) => {
+            let r = render_macro_call(e, mut env, name, args)
+            if r is .Err(msg) { return .Err(msg.clone()) }
+            .Ok(.Safe(match r { .Ok(v) => v, .Err(_) => "".clone() }))
+        },
+    }
+}
+
+fn matches_null(v: Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value, str> {
+    if op == "?:" {
+        let cond = eval_expr(e, mut env, parts[1])
+        if cond is .Err(msg) { return .Err(msg.clone()) }
+        if truthy(match cond { .Ok(x) => x, .Err(_) => Value.Null }) {
+            return eval_expr(e, mut env, parts[0])
+        }
+        return eval_expr(e, mut env, parts[2])
+    }
+    let a_r = eval_expr(e, mut env, parts[0])
+    if a_r is .Err(msg) { return .Err(msg.clone()) }
+    let a = match a_r { .Ok(x) => x, .Err(_) => Value.Null }
+    let b_r = eval_expr(e, mut env, parts[1])
+    if b_r is .Err(msg) { return .Err(msg.clone()) }
+    let b = match b_r { .Ok(x) => x, .Err(_) => Value.Null }
+    if op == "~" {
+        let joined = "${display(a)}${display(b)}"
+        if is_safe(a) && is_safe(b) { return .Ok(.Safe(joined)) }
+        return .Ok(.Text(joined))
+    }
+    if op == "+" {
+        let a_text = match a { .Text(_) => true, .Safe(_) => true, _ => false }
+        let b_text = match b { .Text(_) => true, .Safe(_) => true, _ => false }
+        if a_text && b_text {
+            let joined = "${display(a)}${display(b)}"
+            if is_safe(a) && is_safe(b) { return .Ok(.Safe(joined)) }
+            return .Ok(.Text(joined))
+        }
+        if a is .List(xs) && b is .List(ys) {
+            let out = Vec.new<Value>()
+            for x in xs { out.push(x.clone()) }
+            for y in ys { out.push(y.clone()) }
+            return .Ok(.List(out))
         }
     }
-    let r = eval_filtered(context, locals, loops, expr, filters)
-    write_value(mut out, r.0, r.1)
+    let x = to_number(a)
+    let y = to_number(b)
+    if x is .None || y is .None {
+        return .Err("cannot apply ${op} to ${display(a)} and ${display(b)}")
+    }
+    let xv = x ?? 0.0
+    let yv = y ?? 0.0
+    let both_int = match a { .Int(_) => true, _ => false } && match b { .Int(_) => true, _ => false }
+    if op == "+" {
+        if both_int { return .Ok(.Int(xv.to_i64() + yv.to_i64())) }
+        return .Ok(.Float(xv + yv))
+    }
+    if op == "-" {
+        if both_int { return .Ok(.Int(xv.to_i64() - yv.to_i64())) }
+        return .Ok(.Float(xv - yv))
+    }
+    if op == "*" {
+        if both_int { return .Ok(.Int(xv.to_i64() * yv.to_i64())) }
+        return .Ok(.Float(xv * yv))
+    }
+    if op == "/" {
+        if yv == 0.0 { return .Err("division by zero".clone()) }
+        return .Ok(.Float(xv / yv))
+    }
+    if op == "//" {
+        if yv == 0.0 { return .Err("division by zero".clone()) }
+        let q = xv / yv
+        let floored = if q >= 0.0 { q.to_i64() } else if q == q.to_i64().to_f64() { q.to_i64() } else { q.to_i64() - 1 }
+        return .Ok(.Int(floored))
+    }
+    if op == "%" {
+        if yv == 0.0 { return .Err("division by zero".clone()) }
+        if both_int { return .Ok(.Int(xv.to_i64() % yv.to_i64())) }
+        let q = (xv / yv).to_i64()
+        return .Ok(.Float(xv - q.to_f64() * yv))
+    }
+    if op == "**" {
+        let result: f64 = 1.0
+        let exp = yv.to_i64()
+        if exp >= 0 {
+            let i: i64 = 0
+            loop {
+                if i >= exp { break }
+                result = result * xv
+                i = i + 1
+            }
+        } else {
+            let i: i64 = 0
+            loop {
+                if i >= 0 - exp { break }
+                result = result / xv
+                i = i + 1
+            }
+        }
+        if both_int && exp >= 0 { return .Ok(.Int(result.to_i64())) }
+        return .Ok(.Float(result))
+    }
+    .Err("unknown operator: ${op}")
+}
+
+fn eval_filtered(e: Engine, mut env: Env, expr: Expr, filters: Vec<Filter>) -> Result<(Value, bool), str> {
+    let v_r = eval_expr(e, mut env, expr)
+    if v_r is .Err(msg) { return .Err(msg.clone()) }
+    let v = match v_r { .Ok(x) => x, .Err(_) => Value.Null }
+    let raw = is_safe(v)
+    for f in filters {
+        let r = apply_filter(e, mut env, v, f)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+        let pair = match r { .Ok(x) => x, .Err(_) => (Value.Null, false) }
+        v = pair.0
+        if pair.1 { raw = true }
+    }
+    .Ok((v, raw))
+}
+
+fn eval_output(e: Engine, mut env: Env, expr: Expr, mut out: std.bytes.Bytes) -> Result<u64, str> {
+    // Fast path: borrow the value, write it in place.
+    match expr {
+        .Path(parts) => {
+            if !parts.is_empty() && parts[0] == "loop" {
+                let lv = loop_value(mut env, parts)
+                if lv is .Some(v) {
+                    write_value(mut out, v, false)
+                    return .Ok(1)
+                }
+            }
+            let r = resolve_path(mut env, parts)
+            if r is .Some(v) { write_value(mut out, v, false) }
+            return .Ok(1)
+        },
+        .Lit(v) => {
+            write_value(mut out, v, false)
+            return .Ok(1)
+        },
+        _ => {},
+    }
+    let v_r = eval_expr(e, mut env, expr)
+    if v_r is .Err(msg) { return .Err(msg.clone()) }
+    let v = match v_r { .Ok(x) => x, .Err(_) => Value.Null }
+    write_value(mut out, v, is_safe(v))
+    .Ok(1)
+}
+
+// Render the parent version of the block currently being rendered.
+fn render_super(e: Engine, mut env: Env) -> Result<str, str> {
+    if env.supers.is_empty() {
+        return .Err("super() called outside a block".clone())
+    }
+    let frame = env.supers[env.supers.len() - 1].clone()
+    if !frame.has_super {
+        return .Err("super() has no parent block to render".clone())
+    }
+    // Find the next override up the chain, else the default body.
+    let body = frame.default_body.clone()
+    let next_index = env.chain.len()
+    let body_has_super = false
+    let i = frame.next_index
+    loop {
+        if i >= env.chain.len() { break }
+        let found = env.chain[i].get_view(frame.name)
+        if found is .Some(nodes) {
+            body = nodes.to_owned()
+            next_index = i + 1
+            body_has_super = true
+            break
+        }
+        i = i + 1
+    }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let saved_macros = env.macros.clone()
+    env.supers.push(BlockFrame { name: frame.name.clone(), default_body: frame.default_body.clone(), next_index: next_index, has_super: body_has_super })
+    let r = render_nodes(e, body, mut env, mut buf)
+    let _ = try env.supers.pop()
+    env.macros = saved_macros
+    if r is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(buf.to_str() ?? "".clone())
+}
+
+fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>) -> Result<str, str> {
+    if name == "super" {
+        if !args.is_empty() { return .Err("super() takes no arguments".clone()) }
+        return render_super(e, mut env)
+    }
+    if name == "loop.cycle" {
+        if env.loops.is_empty() { return .Err("loop.cycle called outside a loop".clone()) }
+        if args.is_empty() { return .Err("loop.cycle needs at least one argument".clone()) }
+        let top = env.loops[env.loops.len() - 1].clone()
+        let pick = args[top.index % args.len()].1.clone()
+        let v = eval_expr(e, mut env, pick)
+        if v is .Err(msg) { return .Err(msg.clone()) }
+        return .Ok(display(match v { .Ok(x) => x, .Err(_) => Value.Null }))
+    }
+    if env.depth >= 64 { return .Err("template recursion too deep".clone()) }
+    let def: MacroDefn = match env.macros.get_view(name) {
+        .Some(d) => d.to_owned(),
+        .None => {
+            if name == "caller" {
+                return .Err("caller() called but no call block is active".clone())
+            }
+            return .Err("macro not found: ${name}")
+        },
+    }
+    if def.is_caller {
+        return render_caller(e, mut env, def, args)
+    }
+    // Bind arguments: positional in order, keyword by name, extra
+    // positional values collect into varargs and extra keywords into
+    // kwargs, as in Jinja. Giving one parameter twice is an error.
+    let positional = Vec.new<Expr>()
+    let extra_kwargs = Vec.new<(str, Expr)>()
+    for arg in args {
+        if arg.0.is_empty() {
+            positional.push(arg.1.clone())
+        } else {
+            let known = false
+            for p in def.params { if p.0 == arg.0 { known = true } }
+            if !known { extra_kwargs.push(arg.clone()) }
+        }
+    }
+    let seen_kwargs = Vec.new<str>()
+    for arg in args {
+        if !arg.0.is_empty() {
+            if seen_kwargs.contains(arg.0) {
+                return .Err("macro ${name}: argument ${arg.0} given twice")
+            }
+            seen_kwargs.push(arg.0.clone())
+        }
+    }
+    let macro_locals = Vec.new<(str, Value)>()
+    let i: u64 = 0
+    for p in def.params {
+        let value: Value = .Null
+        let filled = false
+        for arg in args {
+            if arg.0 == p.0 {
+                if i < positional.len() {
+                    return .Err("macro ${name}: argument ${p.0} given twice")
+                }
+                let v = eval_expr(e, mut env, arg.1)
+                if v is .Err(msg) { return .Err(msg.clone()) }
+                value = match v { .Ok(x) => x, .Err(_) => Value.Null }
+                filled = true
+            }
+        }
+        if !filled && i < positional.len() {
+            let v = eval_expr(e, mut env, positional[i])
+            if v is .Err(msg) { return .Err(msg.clone()) }
+            value = match v { .Ok(x) => x, .Err(_) => Value.Null }
+            filled = true
+        }
+        if !filled && p.2 {
+            // Defaults evaluate in the caller's scope, with earlier
+            // parameters already bound so b=a works.
+            let saved_locals = env.locals.clone()
+            for bound in macro_locals { env.locals.push(bound.clone()) }
+            let v = eval_expr(e, mut env, p.1)
+            env.locals = saved_locals
+            if v is .Err(msg) { return .Err(msg.clone()) }
+            value = match v { .Ok(x) => x, .Err(_) => Value.Null }
+        }
+        macro_locals.push((p.0.clone(), value))
+        i = i + 1
+    }
+    let varargs = Vec.new<Value>()
+    let vi = def.params.len()
+    loop {
+        if vi >= positional.len() { break }
+        let v = eval_expr(e, mut env, positional[vi])
+        if v is .Err(msg) { return .Err(msg.clone()) }
+        varargs.push((match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
+        vi = vi + 1
+    }
+    macro_locals.push(("varargs".clone(), .List(varargs)))
+    let kwargs = Map.new<str, Value>()
+    for arg in extra_kwargs {
+        let v = eval_expr(e, mut env, arg.1)
+        if v is .Err(msg) { return .Err(msg.clone()) }
+        kwargs.insert(arg.0.clone(), (match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
+    }
+    macro_locals.push(("kwargs".clone(), .Map(kwargs)))
+    // Macros see the render context and their arguments, not the
+    // caller's locals (unless the caller body is being rendered).
+    // Output is captured so filters can apply to it; values inside
+    // the body are already escaped as they render.
+    let saved_locals = env.locals.clone()
+    let saved_loops = env.loops.clone()
+    let saved_supers = env.supers.clone()
+    let saved_context = env.context.clone()
+    let saved_macros = env.macros.clone()
+    let saved_protected = env.protected.clone()
+    def.home.for_each({ k, v => env.macros.insert(k.clone(), v.clone()) })
+    env.locals = macro_locals
+    env.loops = Vec.new<LoopState>()
+    env.supers = Vec.new<BlockFrame>()
+    env.protected = Vec.new<str>()
+    if !def.with_context {
+        env.context = Map.new<str, Value>()
+    }
+    env.depth = env.depth + 1
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let r = render_nodes(e, def.body, mut env, mut buf)
+    env.depth = env.depth - 1
+    env.locals = saved_locals
+    env.loops = saved_loops
+    env.supers = saved_supers
+    env.context = saved_context
+    env.macros = saved_macros
+    env.protected = saved_protected
+    if r is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(buf.to_str() ?? "".clone())
+}
+
+// Render a call block's body in the scope where the call was written.
+fn render_caller(e: Engine, mut env: Env, def: MacroDefn, args: Vec<(str, Expr)>) -> Result<str, str> {
+    if env.depth >= 64 { return .Err("template recursion too deep".clone()) }
+    let positional = Vec.new<Value>()
+    for arg in args {
+        let v = eval_expr(e, mut env, arg.1)
+        if v is .Err(msg) { return .Err(msg.clone()) }
+        positional.push((match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
+    }
+    let saved_locals = env.locals.clone()
+    let saved_loops = env.loops.clone()
+    let saved_supers = env.supers.clone()
+    let saved_context = env.context.clone()
+    env.locals = def.caller_locals.clone()
+    let i: u64 = 0
+    for param in def.caller_params {
+        let value = if i < positional.len() { positional[i].clone() } else { Value.Null }
+        env.locals.push((param.clone(), value))
+        i = i + 1
+    }
+    env.loops = def.caller_loops.clone()
+    env.supers = def.caller_supers.clone()
+    env.context = def.caller_context.clone()
+    env.depth = env.depth + 1
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let r = render_nodes(e, def.body, mut env, mut buf)
+    env.depth = env.depth - 1
+    env.locals = saved_locals
+    env.loops = saved_loops
+    env.supers = saved_supers
+    env.context = saved_context
+    if r is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(buf.to_str() ?? "".clone())
 }
 
 // ---------- template parsing (once, at compile time) ----------
@@ -955,6 +2335,30 @@ fn find_tag(src: str, from: u64) -> (u64, str) {
     (src.len(), "".clone())
 }
 
+// Find a tag close delimiter, ignoring delimiters inside quoted
+// strings so {{ "}}" }} and {% if x == "%}" %} parse correctly.
+fn find_tag_close(src: str, from: u64, close_pat: str) -> Option<u64> {
+    if close_pat == "#}" {
+        return find_opt(src, close_pat, from)
+    }
+    let i = from
+    let quote: u8 = 0
+    loop {
+        if i + 1 >= src.len() { break }
+        let b = src.byte(i)
+        if quote != 0 {
+            if b == 92 { i = i + 1 }
+            else if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if src[i..i + 2] == close_pat {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
 // Inner tag text plus whitespace-control flags: {{- x -}} trims both
 // sides, {{+ x +}} is an explicit no-trim marker.
 fn tag_inner(raw: str) -> (str, bool, bool) {
@@ -966,18 +2370,31 @@ fn tag_inner(raw: str) -> (str, bool, bool) {
     (s.trim(), trim_left, trim_right)
 }
 
-fn extract_blocks(src: str) -> Map<str, str> {
+// First word of a tag body and the rest: ("block", "title required").
+fn tag_word(inner: str) -> (str, str) {
+    let i: u64 = 0
+    loop {
+        if i >= inner.len() { break }
+        if is_ws(inner.byte(i)) || inner.byte(i) == 40 { break }
+        i = i + 1
+    }
+    (inner[0..i].clone(), inner[i..inner.len()].trim())
+}
+
+// Block overrides of a child template as raw bodies, plus an error
+// string (duplicate block names are an error, as in Jinja).
+fn extract_blocks(src: str) -> (Map<str, str>, str) {
     let blocks = Map.new<str, str>()
     let pos: u64 = 0
     loop {
         let tag = find_opt(src, "{%", pos)
         if tag is .None { break }
         let t = tag ?? src.len()
-        let close = find_opt(src, "%}", t) ?? src.len()
+        let close = find_tag_close(src, t + 2, "%}") ?? src.len()
         let parsed = tag_inner(src[t + 2..close])
         let inner = parsed.0
         if inner.starts_with("block ") {
-            let name = inner[6..inner.len()].trim()
+            let name = tag_word(inner[6..inner.len()].trim()).0
             let body_start = if parsed.2 { skip_ws(src, close + 2) } else { close + 2 }
             // find matching endblock, honoring nested blocks
             let depth: u64 = 1
@@ -988,11 +2405,15 @@ fn extract_blocks(src: str) -> Map<str, str> {
                 let nt = find_opt(src, "{%", scan)
                 if nt is .None { break }
                 let n = nt ?? src.len()
-                let nc = find_opt(src, "%}", n) ?? src.len()
+                let nc = find_tag_close(src, n + 2, "%}") ?? src.len()
                 let np = tag_inner(src[n + 2..nc])
                 if np.0.starts_with("block ") {
                     depth = depth + 1
-                } else if np.0.starts_with("endblock") {
+                } else if np.0 == "endblock" || np.0.starts_with("endblock ") {
+                    let end_name = tag_word(np.0[8..np.0.len()].trim()).0
+                    if depth == 1 && !end_name.is_empty() && end_name != name {
+                        return (blocks, "endblock name ${end_name} does not match block ${name}")
+                    }
                     depth = depth - 1
                     if depth == 0 {
                         body_end = if np.1 { trim_ws_back(src, n) } else { n }
@@ -1003,77 +2424,171 @@ fn extract_blocks(src: str) -> Map<str, str> {
                 scan = nc + 2
             }
             if depth == 0 {
+                if blocks.contains(name) {
+                    return (blocks, "duplicate block name: ${name}")
+                }
                 blocks.insert(name.clone(), src[body_start..body_end].clone())
                 pos = after
                 continue
             }
-            break
+            return (blocks, "unclosed block tag: ${name}")
         }
         pos = close + 2
     }
-    blocks
+    (blocks, "".clone())
 }
 
 fn collect_macros(nodes: Vec<Node>) -> Map<str, MacroDefn> {
     let macros = Map.new<str, MacroDefn>()
     for node in nodes {
         if node is .MacroDef(name, params, body) {
-            macros.insert(name.clone(), MacroDefn { params: params.clone(), body: body.clone() })
+            macros.insert(name.clone(), macro_defn(params, body))
         }
     }
     macros
 }
 
+fn collect_imports(nodes: Vec<Node>) -> Vec<ImportSpec> {
+    let imports = Vec.new<ImportSpec>()
+    for node in nodes {
+        match node {
+            .FromImport(tpl, names, with_context) => {
+                imports.push(ImportSpec { tpl: tpl.clone(), names: names.clone(), alias: "".clone(), with_context: with_context, is_namespace: false })
+            },
+            .ImportNs(tpl, alias, with_context) => {
+                imports.push(ImportSpec { tpl: tpl.clone(), names: Vec.new<(str, str)>(), alias: alias.clone(), with_context: with_context, is_namespace: true })
+            },
+            _ => {},
+        }
+    }
+    imports
+}
+
+// Skip leading whitespace and comments so an extends tag after a
+// comment is still the first tag, as Jinja allows.
+fn skip_leading_comments(src: str) -> u64 {
+    let pos = skip_ws(src, 0)
+    loop {
+        if pos + 1 < src.len() && src[pos..pos + 2] == "{#" {
+            let close = find_opt(src, "#}", pos + 2)
+            if close is .None { return pos }
+            pos = skip_ws(src, (close ?? pos) + 2)
+            continue
+        }
+        break
+    }
+    pos
+}
+
 fn parse_compiled(src: str) -> Compiled {
-    let trimmed = src.trim()
-    if trimmed.starts_with("{%") {
-        let tag_end = find_opt(trimmed, "%}", 0) ?? 0
-        let inner = tag_inner(trimmed[2..tag_end]).0
+    let start = skip_leading_comments(src)
+    let rest = src[start..src.len()]
+    if rest.starts_with("{%") {
+        let tag_end = find_tag_close(rest, 2, "%}") ?? 0
+        let inner = tag_inner(rest[2..tag_end]).0
         if inner.starts_with("extends ") {
-            let parent_name = unquote(inner[8..inner.len()])
+            let parent_text = inner[8..inner.len()].trim()
+            let parent_parsed = parse_expr(parent_text)
+            if parent_parsed is .Err(msg) {
+                let bad = empty_compiled()
+                bad.error = msg.clone()
+                bad.source_len = src.len()
+                return bad
+            }
+            let parent_expr = match parent_parsed { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }
+            let after_extends = rest[tag_end + 2..rest.len()]
             let blocks = Map.new<str, Vec<Node>>()
-            let raw_blocks = extract_blocks(trimmed)
-            let err = "".clone()
-            raw_blocks.for_each({ k, v =>
+            let extracted = extract_blocks(after_extends)
+            let err = extracted.1.clone()
+            extracted.0.for_each({ k, v =>
                 let parsed = parse_nodes(v)
                 match parsed {
                     .Ok(nodes) => blocks.insert(k.clone(), nodes),
                     .Err(m) => { err = m.clone() },
                 }
             })
-            // Macros defined at the top level of a child template are
-            // available inside its blocks.
+            // Macros, imports and set assignments at the top level of
+            // a child template are available inside its blocks.
             let macros = Map.new<str, MacroDefn>()
-            let top = parse_nodes(trimmed[tag_end + 2..trimmed.len()])
-            if top is .Ok(nodes) {
-                let found = collect_macros(nodes)
-                found.for_each({ k, v => macros.insert(k.clone(), v.clone()) })
+            let imports = Vec.new<ImportSpec>()
+            let top_nodes = Vec.new<Node>()
+            let top = parse_nodes(after_extends)
+            match top {
+                .Ok(nodes) => {
+                    let found = collect_macros(nodes)
+                    found.for_each({ k, v => macros.insert(k.clone(), v.clone()) })
+                    for spec in collect_imports(nodes) { imports.push(spec.clone()) }
+                    for node in nodes {
+                        match node {
+                            .Set(_, _) => top_nodes.push(node.clone()),
+                            .SetBlock(_, _, _) => top_nodes.push(node.clone()),
+                            _ => {},
+                        }
+                    }
+                },
+                .Err(m) => { if err.is_empty() { err = m.clone() } },
             }
-            return Compiled { parent: parent_name, blocks: blocks, macros: macros, nodes: Vec.new<Node>(), error: err, source_len: src.len() }
+            return Compiled {
+                parent_expr: parent_expr,
+                has_parent: true,
+                blocks: blocks,
+                macros: macros,
+                imports: imports,
+                top_nodes: top_nodes,
+                nodes: Vec.new<Node>(),
+                error: err,
+                source_len: src.len(),
+            }
         }
     }
     match parse_nodes(src) {
-        .Ok(nodes) => Compiled { parent: "".clone(), blocks: Map.new<str, Vec<Node>>(), macros: collect_macros(nodes), nodes: nodes, error: "".clone(), source_len: src.len() },
-        .Err(m) => Compiled { parent: "".clone(), blocks: Map.new<str, Vec<Node>>(), macros: Map.new<str, MacroDefn>(), nodes: Vec.new<Node>(), error: m.clone(), source_len: src.len() },
+        .Ok(nodes) => Compiled {
+            parent_expr: .Lit(.Null),
+            has_parent: false,
+            blocks: Map.new<str, Vec<Node>>(),
+            macros: collect_macros(nodes),
+            imports: collect_imports(nodes),
+            top_nodes: Vec.new<Node>(),
+            nodes: nodes,
+            error: "".clone(),
+            source_len: src.len(),
+        },
+        .Err(m) => {
+            let bad = empty_compiled()
+            bad.error = m.clone()
+            bad.source_len = src.len()
+            bad
+        },
     }
 }
 
-fn parse_macro_params(s: str) -> Vec<(str, Expr, bool)> {
+fn parse_macro_params(s: str) -> Result<Vec<(str, Expr, bool)>, str> {
     let params = Vec.new<(str, Expr, bool)>()
-    if s.trim().is_empty() { return params }
+    if s.trim().is_empty() { return .Ok(params) }
     for part in split_top(s, 44) {
         let p = part.trim()
+        if p.is_empty() { continue }
         let eq = find_opt(p, "=", 0)
         if eq is .Some(eq_idx) {
-            params.push((p[0..eq_idx].trim(), parse_expr(p[eq_idx + 1..p.len()]), true))
-        } else if !p.is_empty() {
+            let name = p[0..eq_idx].trim()
+            if !is_ident(name) { return .Err("bad macro parameter: ${p}") }
+            let parsed = parse_expr(p[eq_idx + 1..p.len()].clone())
+            if parsed is .Err(msg) { return .Err(msg.clone()) }
+            params.push((name, match parsed { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }, true))
+        } else {
+            if !is_ident(p) { return .Err("bad macro parameter: ${p}") }
             params.push((p.clone(), .Lit(.Null), false))
         }
     }
-    params
+    .Ok(params)
 }
 
 fn parse_nodes(src: str) -> Result<Vec<Node>, str> {
+    parse_nodes_depth(src, 0)
+}
+
+fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
+    if depth > 200 { return .Err("template nested too deep".clone()) }
     let nodes = Vec.new<Node>()
     let pending = "".clone()
     let pos: u64 = 0
@@ -1093,7 +2608,7 @@ fn parse_nodes(src: str) -> Result<Vec<Node>, str> {
         trim_next_left = false
 
         let close_pat = if kind == "{{" { "}}" } else if kind == "{%" { "%}" } else { "#}" }
-        let close_idx = find_opt(src, close_pat, idx + 2)
+        let close_idx = find_tag_close(src, idx + 2, close_pat)
         if close_idx is .None { return .Err("unclosed tag at ${idx}") }
         let close = close_idx ?? src.len()
         let parsed = tag_inner(src[idx + 2..close])
@@ -1111,25 +2626,29 @@ fn parse_nodes(src: str) -> Result<Vec<Node>, str> {
             pending = "".clone()
         }
         if kind == "{{" {
-            let parts = split_top(inner, 124)
-            nodes.push(.Output(parse_expr(parts[0]), parse_filters(parts, 1)))
+            let expr = parse_expr(inner)
+            if expr is .Err(msg) { return .Err(msg.clone()) }
+            nodes.push(.Output(match expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }))
             pos = after
             continue
         }
         // {% ... %}
-        if inner.starts_with("if ") {
-            let branches = collect_if(src, after, inner[3..inner.len()].trim(), parsed.2)
+        let word = tag_word(inner)
+        if word.0 == "if" {
+            let branches = collect_if(src, after, word.1, parsed.2)
             if branches is .Err(msg) { return .Err(msg.clone()) }
             let b = match branches { .Ok(v) => v, .Err(_) => (Vec.new<(str, str)>(), after, false) }
             let compiled_branches = Vec.new<(Expr, bool, Vec<Node>)>()
             for br in b.0 {
-                let body = parse_nodes(br.1)
+                let body = parse_nodes_depth(br.1, depth + 1)
                 if body is .Err(msg) { return .Err(msg.clone()) }
                 let body_nodes = match body { .Ok(v) => v, .Err(_) => Vec.new<Node>() }
                 if br.0 == "else" {
                     compiled_branches.push((.Lit(.Bool(true)), true, body_nodes))
                 } else {
-                    compiled_branches.push((parse_expr(br.0), false, body_nodes))
+                    let cond = parse_expr(br.0)
+                    if cond is .Err(msg) { return .Err(msg.clone()) }
+                    compiled_branches.push((match cond { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }, false, body_nodes))
                 }
             }
             nodes.push(.If(compiled_branches))
@@ -1137,48 +2656,102 @@ fn parse_nodes(src: str) -> Result<Vec<Node>, str> {
             trim_next_left = b.2
             continue
         }
-        if inner.starts_with("for ") {
-            let rest = inner[4..inner.len()].trim()
-            let in_idx = find_opt(rest, " in ", 0)
+        if word.0 == "for" {
+            let rest = word.1
+            let in_idx = find_for_in(rest)
             if in_idx is .None { return .Err("bad for tag: ${inner}") }
-            let var_name = rest[0..in_idx ?? 0].trim()
-            let list_expr = rest[(in_idx ?? 0) + 4..rest.len()].trim()
-            let body = collect_block(src, after, "for", "endfor", parsed.2)
+            let vars_text = rest[0..in_idx ?? 0].trim()
+            let vars = Vec.new<str>()
+            for part in vars_text.split(",") {
+                let var_name = part.trim()
+                if !is_ident(var_name) { return .Err("bad for variable: ${var_name}") }
+                vars.push(var_name.clone())
+            }
+            let list_text = rest[(in_idx ?? 0) + 4..rest.len()].trim()
+            let list_expr = parse_expr(list_text)
+            if list_expr is .Err(msg) { return .Err(msg.clone()) }
+            let body = collect_block_else(src, after, "for", "endfor", parsed.2)
             if body is .Err(msg) { return .Err(msg.clone()) }
-            let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
-            let body_nodes = parse_nodes(bb.0)
+            let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), "".clone(), after, false) }
+            let body_nodes = parse_nodes_depth(bb.0, depth + 1)
             if body_nodes is .Err(msg) { return .Err(msg.clone()) }
-            nodes.push(.For(var_name, parse_expr(list_expr), match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
-            pos = bb.1
-            trim_next_left = bb.2
+            let else_nodes = parse_nodes_depth(bb.1, depth + 1)
+            if else_nodes is .Err(msg) { return .Err(msg.clone()) }
+            nodes.push(.For(vars, match list_expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) },
+                match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() },
+                match else_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            pos = bb.2
+            trim_next_left = bb.3
             continue
         }
-        if inner.starts_with("macro ") {
-            let rest = inner[6..inner.len()].trim()
+        if word.0 == "macro" {
+            let rest = word.1
             let open = find_opt(rest, "(", 0)
             if open is .None || !rest.ends_with(")") { return .Err("bad macro tag: ${inner}") }
             let o = open ?? 0
             let name = rest[0..o].trim()
             if !is_ident(name) { return .Err("bad macro name: ${name}") }
             let params = parse_macro_params(rest[o + 1..rest.len() - 1])
+            if params is .Err(msg) { return .Err(msg.clone()) }
             let body = collect_block(src, after, "macro", "endmacro", parsed.2)
             if body is .Err(msg) { return .Err(msg.clone()) }
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
-            let body_nodes = parse_nodes(bb.0)
+            let body_nodes = parse_nodes_depth(bb.0, depth + 1)
             if body_nodes is .Err(msg) { return .Err(msg.clone()) }
-            nodes.push(.MacroDef(name, params, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            nodes.push(.MacroDef(name, match params { .Ok(v) => v, .Err(_) => Vec.new<(str, Expr, bool)>() },
+                match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
             pos = bb.1
             trim_next_left = bb.2
             continue
         }
-        if inner.starts_with("from ") {
-            // {% from "tpl" import card, badge as b %}
-            let rest = inner[5..inner.len()].trim()
+        if word.0 == "call" {
+            // {% call wrap() %}...{% endcall %}
+            // {% call(item) wrap() %}{{ item }}{% endcall %}
+            let rest = word.1
+            let caller_params = Vec.new<str>()
+            if rest.starts_with("(") {
+                let close_paren = find_opt(rest, ")", 0)
+                if close_paren is .None { return .Err("bad call tag: ${inner}") }
+                let cp = close_paren ?? 0
+                for part in rest[1..cp].clone().split(",") {
+                    let param = part.trim()
+                    if !param.is_empty() {
+                        if !is_ident(param) { return .Err("bad caller parameter: ${param}") }
+                        caller_params.push(param.clone())
+                    }
+                }
+                rest = rest[cp + 1..rest.len()].trim()
+            }
+            let call_expr = parse_expr(rest)
+            if call_expr is .Err(msg) { return .Err(msg.clone()) }
+            let expr = match call_expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }
+            let is_call = match expr { .Call(_, _) => true, _ => false }
+            if !is_call { return .Err("call tag needs a macro call: ${inner}") }
+            let body = collect_block(src, after, "call", "endcall", parsed.2)
+            if body is .Err(msg) { return .Err(msg.clone()) }
+            let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
+            let body_nodes = parse_nodes_depth(bb.0, depth + 1)
+            if body_nodes is .Err(msg) { return .Err(msg.clone()) }
+            nodes.push(.CallBlock(expr, caller_params, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            pos = bb.1
+            trim_next_left = bb.2
+            continue
+        }
+        if word.0 == "from" {
+            // {% from "tpl" import card, badge as b [with|without context] %}
+            let rest = word.1
             let imp = find_opt(rest, " import ", 0)
             if imp is .None { return .Err("bad from tag: ${inner}") }
             let tpl_name = unquote(rest[0..imp ?? 0])
+            let import_tail = rest[(imp ?? 0) + 8..rest.len()].trim()
+            let with_context = true
+            if import_tail.ends_with(" without context") {
+                with_context = false
+                import_tail = import_tail[0..import_tail.len() - 16].trim()
+            } else if import_tail.ends_with(" with context") {
+                import_tail = import_tail[0..import_tail.len() - 13].trim()
+            }
             let imports = Vec.new<(str, str)>()
-            let import_tail = rest[(imp ?? 0) + 8..rest.len()].clone()
             for part in import_tail.split(",") {
                 let p = part.trim()
                 let as_idx = find_opt(p, " as ", 0)
@@ -1188,12 +2761,33 @@ fn parse_nodes(src: str) -> Result<Vec<Node>, str> {
                     imports.push((p.clone(), p.clone()))
                 }
             }
-            nodes.push(.FromImport(tpl_name, imports))
+            if imports.is_empty() { return .Err("bad from tag: ${inner}") }
+            nodes.push(.FromImport(tpl_name, imports, with_context))
             pos = after
             continue
         }
-        if inner == "raw" {
-            let body = collect_block(src, after, "raw", "endraw", parsed.2)
+        if word.0 == "import" {
+            // {% import "tpl" as ns [with|without context] %}
+            let rest = word.1
+            let with_context = true
+            if rest.ends_with(" without context") {
+                with_context = false
+                rest = rest[0..rest.len() - 16].trim()
+            } else if rest.ends_with(" with context") {
+                rest = rest[0..rest.len() - 13].trim()
+            }
+            let as_idx = find_opt(rest, " as ", 0)
+            if as_idx is .None { return .Err("bad import tag: ${inner}") }
+            let ai = as_idx ?? 0
+            let tpl_name = unquote(rest[0..ai])
+            let alias = rest[ai + 4..rest.len()].trim()
+            if !is_ident(alias) { return .Err("bad import alias: ${alias}") }
+            nodes.push(.ImportNs(tpl_name, alias, with_context))
+            pos = after
+            continue
+        }
+        if word.0 == "raw" && word.1.is_empty() {
+            let body = collect_raw(src, after, parsed.2)
             if body is .Err(msg) { return .Err(msg.clone()) }
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
             if !bb.0.is_empty() { nodes.push(.Text(bb.0.clone())) }
@@ -1201,45 +2795,143 @@ fn parse_nodes(src: str) -> Result<Vec<Node>, str> {
             trim_next_left = bb.2
             continue
         }
-        if inner.starts_with("filter ") {
-            let parts = split_top(inner[7..inner.len()].trim(), 124)
+        if word.0 == "filter" {
+            let filters = parse_filter_chain(word.1)
+            if filters is .Err(msg) { return .Err(msg.clone()) }
             let body = collect_block(src, after, "filter", "endfilter", parsed.2)
             if body is .Err(msg) { return .Err(msg.clone()) }
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
-            let body_nodes = parse_nodes(bb.0)
+            let body_nodes = parse_nodes_depth(bb.0, depth + 1)
             if body_nodes is .Err(msg) { return .Err(msg.clone()) }
-            nodes.push(.FilterBlock(parse_filters(parts, 0), match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            nodes.push(.FilterBlock(match filters { .Ok(v) => v, .Err(_) => Vec.new<Filter>() },
+                match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
             pos = bb.1
             trim_next_left = bb.2
             continue
         }
-        if inner.starts_with("include ") {
-            nodes.push(.Include(unquote(inner[8..inner.len()])))
+        if word.0 == "include" {
+            // {% include "x" %}, {% include name %},
+            // {% include ["a", "b"] ignore missing %},
+            // with optional with/without context.
+            let rest = word.1
+            let ignore_missing = false
+            let with_context = true
+            let changed = true
+            loop {
+                if !changed { break }
+                changed = false
+                if rest.ends_with(" ignore missing") {
+                    ignore_missing = true
+                    rest = rest[0..rest.len() - 15].trim()
+                    changed = true
+                } else if rest.ends_with(" without context") {
+                    with_context = false
+                    rest = rest[0..rest.len() - 16].trim()
+                    changed = true
+                } else if rest.ends_with(" with context") {
+                    rest = rest[0..rest.len() - 13].trim()
+                    changed = true
+                }
+            }
+            let expr = parse_expr(rest)
+            if expr is .Err(msg) { return .Err(msg.clone()) }
+            let exprs = Vec.new<Expr>()
+            match expr {
+                .Ok(.ListLit(items)) => { for item in items { exprs.push(item.clone()) } },
+                .Ok(v) => exprs.push(v.clone()),
+                .Err(_) => {},
+            }
+            nodes.push(.Include(exprs, ignore_missing, with_context))
             pos = after
             continue
         }
-        if inner.starts_with("block ") {
-            let block_name = inner[6..inner.len()].trim()
+        if word.0 == "block" {
+            let block_parts = word.1.split(" ")
+            let block_name = if block_parts.is_empty() { "".clone() } else { block_parts[0].trim() }
+            if !is_ident(block_name) { return .Err("bad block name: ${block_name}") }
+            let required = false
+            for part in block_parts {
+                let modifier = part.trim()
+                if modifier == "required" { required = true }
+                else if modifier == "scoped" { }
+                else if modifier != block_name && !modifier.is_empty() {
+                    return .Err("unknown block modifier: ${modifier}")
+                }
+            }
             let body = collect_block(src, after, "block", "endblock", parsed.2)
             if body is .Err(msg) { return .Err(msg.clone()) }
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
-            let body_nodes = parse_nodes(bb.0)
+            let body_nodes = parse_nodes_depth(bb.0, depth + 1)
             if body_nodes is .Err(msg) { return .Err(msg.clone()) }
-            nodes.push(.Block(block_name, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            nodes.push(.Block(block_name, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }, required))
             pos = bb.1
             trim_next_left = bb.2
             continue
         }
-        if inner.starts_with("set ") {
-            let rest = inner[4..inner.len()].trim()
-            let eq = find_opt(rest, "=", 0)
+        if word.0 == "set" {
+            let rest = word.1
+            let eq = find_set_eq(rest)
             if eq is .Some(eq_idx) {
                 let name = rest[0..eq_idx].trim()
-                let parts = split_top(rest[eq_idx + 1..rest.len()], 124)
-                nodes.push(.Set(name, parse_expr(parts[0]), parse_filters(parts, 1)))
+                if !is_ident(name) { return .Err("bad set name: ${name}") }
+                let expr = parse_expr(rest[eq_idx + 1..rest.len()].clone())
+                if expr is .Err(msg) { return .Err(msg.clone()) }
+                nodes.push(.Set(name, match expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }))
+                pos = after
+                continue
             }
-            pos = after
+            // Block assignment: {% set x %}...{% endset %},
+            // optionally {% set x | upper %}...{% endset %}.
+            let name = rest.clone()
+            let filters = Vec.new<Filter>()
+            let pipe = find_opt(rest, "|", 0)
+            if pipe is .Some(pipe_idx) {
+                name = rest[0..pipe_idx].trim().clone()
+                let parsed_filters = parse_filter_chain(rest[pipe_idx + 1..rest.len()].trim())
+                if parsed_filters is .Err(msg) { return .Err(msg.clone()) }
+                for f in match parsed_filters { .Ok(v) => v, .Err(_) => Vec.new<Filter>() } {
+                    filters.push(f.clone())
+                }
+            }
+            if !is_ident(name) { return .Err("bad set name: ${name}") }
+            let body = collect_block(src, after, "set", "endset", parsed.2)
+            if body is .Err(msg) { return .Err(msg.clone()) }
+            let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
+            let body_nodes = parse_nodes_depth(bb.0, depth + 1)
+            if body_nodes is .Err(msg) { return .Err(msg.clone()) }
+            nodes.push(.SetBlock(name.clone(), filters.clone(), match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            pos = bb.1
+            trim_next_left = bb.2
             continue
+        }
+        if word.0 == "with" {
+            let assignments = Vec.new<(str, Expr)>()
+            if !word.1.is_empty() {
+                for part in split_top(word.1, 44) {
+                    let p = part.trim()
+                    if p.is_empty() { continue }
+                    let eq = find_set_eq(p)
+                    if eq is .None { return .Err("bad with assignment: ${p}") }
+                    let eq_idx = eq ?? 0
+                    let name = p[0..eq_idx].trim()
+                    if !is_ident(name) { return .Err("bad with name: ${name}") }
+                    let expr = parse_expr(p[eq_idx + 1..p.len()].clone())
+                    if expr is .Err(msg) { return .Err(msg.clone()) }
+                    assignments.push((name, match expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }))
+                }
+            }
+            let body = collect_block(src, after, "with", "endwith", parsed.2)
+            if body is .Err(msg) { return .Err(msg.clone()) }
+            let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
+            let body_nodes = parse_nodes_depth(bb.0, depth + 1)
+            if body_nodes is .Err(msg) { return .Err(msg.clone()) }
+            nodes.push(.With(assignments, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            pos = bb.1
+            trim_next_left = bb.2
+            continue
+        }
+        if word.0 == "extends" {
+            return .Err("extends must be the first tag in the template".clone())
         }
         return .Err("unknown tag: ${inner}")
     }
@@ -1247,180 +2939,47 @@ fn parse_nodes(src: str) -> Result<Vec<Node>, str> {
     .Ok(nodes)
 }
 
-// ---------- rendering (walks the compiled tree) ----------
-
-fn render_compiled(e: Engine, c: Compiled, context: Map<str, Value>, mut locals: Vec<(str, Value)>, mut out: std.bytes.Bytes, overrides: Map<str, Vec<Node>>, mut macros: Map<str, MacroDefn>, mut loops: Vec<(u64, u64)>, depth: u64) -> Result<(), str> {
-    if depth > 32 { return .Err("template recursion too deep") }
-    if !c.error.is_empty() { return .Err(c.error.clone()) }
-    c.macros.for_each({ k, v => macros.insert(k.clone(), v.clone()) })
-    if !c.parent.is_empty() {
-        let parent = e.compiled.get_view(c.parent)
-        if parent is .None { return .Err("parent template not found: ${c.parent}") }
-        let blocks = Map.new<str, Vec<Node>>()
-        c.blocks.for_each({ k, v => blocks.insert(k.clone(), v.clone()) })
-        overrides.for_each({ k, v =>
-            if !blocks.contains(k) { blocks.insert(k.clone(), v.clone()) }
-        })
-        return render_compiled(e, parent ?? empty_compiled(), context, mut locals, mut out, blocks, mut macros, mut loops, depth + 1)
-    }
-    render_nodes(e, c.nodes, context, mut locals, mut out, overrides, mut macros, mut loops, depth)
-}
-
-fn render_macro_call(e: Engine, context: Map<str, Value>, locals: Vec<(str, Value)>, loops: Vec<(u64, u64)>, overrides: Map<str, Vec<Node>>, mut macros: Map<str, MacroDefn>, name: str, args: Vec<(str, Expr)>, depth: u64) -> Result<str, str> {
-    let def: MacroDefn = match macros.get_view(name) {
-        .Some(d) => d.to_owned(),
-        .None => return .Err("macro not found: ${name}"),
-    }
-    // Positional arguments fill parameters in order; keyword arguments
-    // fill by name; the rest take their default (evaluated in the
-    // caller's scope) or null.
-    let positional = Vec.new<Expr>()
-    for arg in args {
-        if arg.0.is_empty() {
-            positional.push(arg.1.clone())
-        } else {
-            let known = false
-            for p in def.params { if p.0 == arg.0 { known = true } }
-            if !known { return .Err("macro ${name}: unknown argument ${arg.0}") }
-        }
-    }
-    if positional.len() > def.params.len() {
-        return .Err("macro ${name}: too many arguments")
-    }
-    let macro_locals = Vec.new<(str, Value)>()
+// Position of the " in " separating for variables from the iterable,
+// ignoring an "in" inside a string or a longer name.
+fn find_for_in(rest: str) -> Option<u64> {
     let i: u64 = 0
-    for p in def.params {
-        let value: Value = .Null
-        let filled = false
-        for arg in args {
-            if arg.0 == p.0 {
-                value = eval_expr(context, locals, loops, arg.1)
-                filled = true
-            }
+    loop {
+        if i + 4 > rest.len() { break }
+        if rest[i..i + 4] == " in " {
+            return .Some(i)
         }
-        if !filled && i < positional.len() {
-            value = eval_expr(context, locals, loops, positional[i])
-            filled = true
-        }
-        if !filled && p.2 {
-            value = eval_expr(context, locals, loops, p.1)
-        }
-        macro_locals.push((p.0.clone(), value))
         i = i + 1
     }
-    // Macros see the render context and their arguments, not the
-    // caller's locals. Output is captured so filters can apply to it;
-    // values inside the body are already escaped as they render.
-    let buf = std.bytes.Bytes.with_capacity(256)
-    let macro_loops = Vec.new<(u64, u64)>()
-    let r = render_nodes(e, def.body, context, mut macro_locals, mut buf, overrides, mut macros, mut macro_loops, depth + 1)
-    match r {
-        .Ok(_) => .Ok(buf.to_str() ?? "".clone()),
-        .Err(m) => .Err(m.clone()),
-    }
+    .None
 }
 
-fn render_nodes(e: Engine, nodes: Vec<Node>, context: Map<str, Value>, mut locals: Vec<(str, Value)>, mut out: std.bytes.Bytes, overrides: Map<str, Vec<Node>>, mut macros: Map<str, MacroDefn>, mut loops: Vec<(u64, u64)>, depth: u64) -> Result<(), str> {
-    if depth > 32 { return .Err("template recursion too deep") }
-    for node in nodes {
-        match node {
-            .Text(s) => out.push_str(s),
-            .Output(expr, filters) => {
-                match expr {
-                    .Call(name, args) => {
-                        let r = render_macro_call(e, context, locals, loops, overrides, mut macros, name, args, depth)
-                        if r is .Err(msg) { return .Err(msg.clone()) }
-                        let captured = match r { .Ok(v) => v, .Err(_) => "".clone() }
-                        let v: Value = .Text(captured)
-                        let raw = true
-                        for f in filters {
-                            let fr = apply_filter(v, f)
-                            v = fr.0
-                            raw = fr.1
-                        }
-                        write_value(mut out, v, raw)
-                    },
-                    _ => eval_output(context, locals, loops, expr, filters, mut out),
-                }
-            },
-            .Set(name, expr, filters) => {
-                let r = eval_filtered(context, locals, loops, expr, filters)
-                locals.push((name.clone(), r.0))
-            },
-            .MacroDef(name, params, body) => {
-                macros.insert(name.clone(), MacroDefn { params: params.clone(), body: body.clone() })
-            },
-            .FromImport(tpl_name, imports) => {
-                let src_tpl = e.compiled.get_view(tpl_name)
-                if src_tpl is .None { return .Err("import template not found: ${tpl_name}") }
-                let tpl = src_tpl ?? empty_compiled()
-                if !tpl.error.is_empty() { return .Err(tpl.error.clone()) }
-                for imp in imports {
-                    match tpl.macros.get_view(imp.0) {
-                        .Some(defn) => macros.insert(imp.1.clone(), defn.to_owned()),
-                        .None => return .Err("macro not found: ${imp.0} in ${tpl_name}"),
-                    }
-                }
-            },
-            .FilterBlock(filters, body) => {
-                let buf = std.bytes.Bytes.with_capacity(256)
-                let r = render_nodes(e, body, context, mut locals, mut buf, overrides, mut macros, mut loops, depth + 1)
-                if r is .Err(msg) { return .Err(msg.clone()) }
-                let v: Value = .Text(buf.to_str() ?? "".clone())
-                let raw = true
-                for f in filters {
-                    let fr = apply_filter(v, f)
-                    v = fr.0
-                    raw = fr.1
-                }
-                write_value(mut out, v, raw)
-            },
-            .If(branches) => {
-                for br in branches {
-                    if br.1 || truthy(eval_expr(context, locals, loops, br.0)) {
-                        let r = render_nodes(e, br.2, context, mut locals, mut out, overrides, mut macros, mut loops, depth + 1)
-                        if r is .Err(msg) { return .Err(msg.clone()) }
-                        break
-                    }
-                }
-            },
-            .For(var_name, list_expr, body) => {
-                let items = eval_expr(context, locals, loops, list_expr)
-                if items is .List(xs) {
-                    let base = locals.len()
-                    let i: u64 = 0
-                    for item in xs {
-                        locals.push((var_name.clone(), item.clone()))
-                        loops.push((i, xs.len()))
-                        let r = render_nodes(e, body, context, mut locals, mut out, overrides, mut macros, mut loops, depth + 1)
-                        let _ = loops.pop() ?? (0, 0)
-                        loop {
-                            if locals.len() <= base { break }
-                            let _ = locals.pop() ?? ("".clone(), .Null)
-                        }
-                        if r is .Err(msg) { return .Err(msg.clone()) }
-                        i = i + 1
-                    }
-                }
-            },
-            .Include(name) => {
-                let inc = e.compiled.get_view(name)
-                if inc is .None { return .Err("include not found: ${name}") }
-                // Macros defined by an included template do not leak
-                // back into the including template.
-                let saved_macros = macros.clone()
-                let r = render_compiled(e, inc ?? empty_compiled(), context, mut locals, mut out, overrides, mut macros, mut loops, depth + 1)
-                macros = saved_macros
-                if r is .Err(msg) { return .Err(msg.clone()) }
-            },
-            .Block(name, body) => {
-                let content = overrides.get_view(name) ?? body
-                let r = render_nodes(e, content, context, mut locals, mut out, overrides, mut macros, mut loops, depth + 1)
-                if r is .Err(msg) { return .Err(msg.clone()) }
-            },
+// Position of the assignment = in a set/with fragment, not ==.
+fn find_set_eq(rest: str) -> Option<u64> {
+    let i: u64 = 0
+    let quote: u8 = 0
+    let depth: u64 = 0
+    loop {
+        if i >= rest.len() { break }
+        let b = rest.byte(i)
+        if quote != 0 {
+            if b == 92 { i = i + 1 }
+            else if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 40 || b == 91 {
+            depth = depth + 1
+        } else if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+        } else if b == 61 && depth == 0 {
+            if i + 1 < rest.len() && rest.byte(i + 1) == 61 {
+                i = i + 1
+            } else {
+                return .Some(i)
+            }
         }
+        i = i + 1
     }
-    .Ok(())
+    .None
 }
 
 // Collect body until matching {% endX %}, honoring nesting of the same
@@ -1434,18 +2993,82 @@ fn collect_block(src: str, from: u64, open_word: str, end_word: str, open_trim_r
         let tag = find_opt(src, "{%", pos)
         if tag is .None { return .Err("unclosed ${open_word} tag") }
         let t = tag ?? src.len()
-        let close = find_opt(src, "%}", t) ?? src.len()
+        let close = find_tag_close(src, t + 2, "%}") ?? src.len()
         let parsed = tag_inner(src[t + 2..close])
         let inner = parsed.0
-        if inner == open_word || inner.starts_with("${open_word} ") {
+        let word = tag_word(inner).0
+        if word == open_word {
             depth = depth + 1
-        } else if inner == end_word || inner.starts_with("${end_word} ") {
+        } else if word == end_word {
             depth = depth - 1
             if depth == 0 {
                 let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
                 let body = if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }
                 return .Ok((body, close + 2, parsed.2))
             }
+        }
+        pos = close + 2
+    }
+}
+
+// Like collect_block, but also captures an {% else %} section at the
+// outer level (for loops). Returns (body, else body, after, trim).
+fn collect_block_else(src: str, from: u64, open_word: str, end_word: str, open_trim_right: bool) -> Result<(str, str, u64, bool), str> {
+    let body_start = if open_trim_right { skip_ws(src, from) } else { from }
+    let else_start: u64 = 0
+    let has_else = false
+    let body_end_at: u64 = 0
+    let depth: u64 = 1
+    let if_depth: u64 = 0
+    let pos = from
+    loop {
+        let tag = find_opt(src, "{%", pos)
+        if tag is .None { return .Err("unclosed ${open_word} tag") }
+        let t = tag ?? src.len()
+        let close = find_tag_close(src, t + 2, "%}") ?? src.len()
+        let parsed = tag_inner(src[t + 2..close])
+        let word = tag_word(parsed.0).0
+        if word == "if" {
+            if_depth = if_depth + 1
+        } else if word == "endif" {
+            if if_depth > 0 { if_depth = if_depth - 1 }
+        } else if word == open_word {
+            depth = depth + 1
+        } else if word == "else" && depth == 1 && if_depth == 0 && !has_else {
+            has_else = true
+            body_end_at = if parsed.1 { trim_ws_back(src, t) } else { t }
+            else_start = if parsed.2 { skip_ws(src, close + 2) } else { close + 2 }
+        } else if word == end_word {
+            depth = depth - 1
+            if depth == 0 {
+                let end_at = if parsed.1 { trim_ws_back(src, t) } else { t }
+                if has_else {
+                    let body = if body_end_at > body_start { src[body_start..body_end_at].clone() } else { "".clone() }
+                    let else_body = if end_at > else_start { src[else_start..end_at].clone() } else { "".clone() }
+                    return .Ok((body, else_body, close + 2, parsed.2))
+                }
+                let body = if end_at > body_start { src[body_start..end_at].clone() } else { "".clone() }
+                return .Ok((body, "".clone(), close + 2, parsed.2))
+            }
+        }
+        pos = close + 2
+    }
+}
+
+// Raw bodies end at the first {% endraw %}; they do not nest.
+fn collect_raw(src: str, from: u64, open_trim_right: bool) -> Result<(str, u64, bool), str> {
+    let body_start = if open_trim_right { skip_ws(src, from) } else { from }
+    let pos = from
+    loop {
+        let tag = find_opt(src, "{%", pos)
+        if tag is .None { return .Err("unclosed raw tag".clone()) }
+        let t = tag ?? src.len()
+        let close = find_tag_close(src, t + 2, "%}") ?? src.len()
+        let parsed = tag_inner(src[t + 2..close])
+        if tag_word(parsed.0).0 == "endraw" {
+            let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
+            let body = if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }
+            return .Ok((body, close + 2, parsed.2))
         }
         pos = close + 2
     }
@@ -1461,26 +3084,27 @@ fn collect_if(src: str, from: u64, first_cond: str, open_trim_right: bool) -> Re
     let pos = from
     loop {
         let tag = find_opt(src, "{%", pos)
-        if tag is .None { return .Err("unclosed if tag") }
+        if tag is .None { return .Err("unclosed if tag".clone()) }
         let t = tag ?? src.len()
-        let close = find_opt(src, "%}", t) ?? src.len()
+        let close = find_tag_close(src, t + 2, "%}") ?? src.len()
         let parsed = tag_inner(src[t + 2..close])
         let inner = parsed.0
-        if inner.starts_with("if ") {
+        let word = tag_word(inner)
+        if word.0 == "if" {
             depth = depth + 1
-        } else if inner == "endif" {
+        } else if word.0 == "endif" {
             depth = depth - 1
             if depth == 0 {
                 let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
                 branches.push((cond.clone(), if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }))
                 return .Ok((branches, close + 2, parsed.2))
             }
-        } else if depth == 1 && inner.starts_with("elif ") {
+        } else if depth == 1 && word.0 == "elif" {
             let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
             branches.push((cond.clone(), if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }))
-            cond = inner[5..inner.len()].trim()
+            cond = word.1
             body_start = if parsed.2 { skip_ws(src, close + 2) } else { close + 2 }
-        } else if depth == 1 && inner == "else" {
+        } else if depth == 1 && word.0 == "else" {
             let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
             branches.push((cond.clone(), if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }))
             cond = "else".clone()
@@ -1488,4 +3112,368 @@ fn collect_if(src: str, from: u64, first_cond: str, open_trim_right: bool) -> Re
         }
         pos = close + 2
     }
+}
+
+// ---------- rendering (walks the compiled tree) ----------
+
+// Register one import spec into env.macros. Names a more-derived
+// template already defined (env.protected) are left alone. Imported
+// macros remember their home template's macros as siblings.
+fn register_import(e: Engine, mut env: Env, spec: ImportSpec) -> Result<u64, str> {
+    let src_tpl = e.compiled.get_view(spec.tpl)
+    if src_tpl is .None { return .Err("import template not found: ${spec.tpl}") }
+    let tpl = src_tpl ?? empty_compiled()
+    if !tpl.error.is_empty() { return .Err(tpl.error.clone()) }
+    if spec.is_namespace {
+        let registered: u64 = 0
+        tpl.macros.for_each({ k, v =>
+            let key = "${spec.alias}.${k}"
+            if !env.protected.contains(key) {
+                let defn = v.clone()
+                defn.home = tpl.macros.clone()
+                defn.with_context = spec.with_context
+                env.macros.insert(key, defn)
+                registered = registered + 1
+            }
+        })
+        return .Ok(registered)
+    }
+    for imp in spec.names {
+        match tpl.macros.get_view(imp.0) {
+            .Some(defn) => {
+                if !env.protected.contains(imp.1) {
+                    let copy = defn.to_owned()
+                    copy.home = tpl.macros.clone()
+                    copy.with_context = spec.with_context
+                    env.macros.insert(imp.1.clone(), copy)
+                }
+            },
+            .None => return .Err("macro not found: ${imp.0} in ${spec.tpl}"),
+        }
+    }
+    .Ok(1)
+}
+
+fn render_compiled(e: Engine, c: Compiled, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
+    if env.depth > 64 { return .Err("template recursion too deep".clone()) }
+    if !c.error.is_empty() { return .Err(c.error.clone()) }
+    // This template's macros and imports fill in names a more-derived
+    // template has not already claimed.
+    c.macros.for_each({ k, v =>
+        if !env.protected.contains(k) {
+            env.macros.insert(k.clone(), v.clone())
+        }
+    })
+    for spec in c.imports {
+        let r = register_import(e, mut env, spec)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+    }
+    if c.has_parent {
+        // Child top-level set assignments run before the parent.
+        let sink = std.bytes.Bytes.with_capacity(64)
+        let top_r = render_nodes(e, c.top_nodes, mut env, mut sink)
+        if top_r is .Err(msg) { return .Err(msg.clone()) }
+        let parent_name_r = eval_expr(e, mut env, c.parent_expr)
+        if parent_name_r is .Err(msg) { return .Err(msg.clone()) }
+        let parent_name = display(match parent_name_r { .Ok(v) => v, .Err(_) => Value.Null })
+        if parent_name.is_empty() {
+            return .Err("extends needs a template name".clone())
+        }
+        let parent = e.compiled.get_view(parent_name)
+        if parent is .None { return .Err("parent template not found: ${parent_name}") }
+        // Protect everything this template defined from ancestors,
+        // and put its blocks at the front of the override chain.
+        let saved_protected = env.protected.clone()
+        c.macros.for_each({ k, _v =>
+            if !env.protected.contains(k) { env.protected.push(k.clone()) }
+        })
+        for spec in c.imports {
+            if spec.is_namespace {
+                let prefix = "${spec.alias}."
+                env.macros.for_each({ k, _v =>
+                    if k.starts_with(prefix) && !env.protected.contains(k) {
+                        env.protected.push(k.clone())
+                    }
+                })
+            } else {
+                for imp in spec.names {
+                    if !env.protected.contains(imp.1) { env.protected.push(imp.1.clone()) }
+                }
+            }
+        }
+        env.chain.push(c.blocks.clone())
+        env.depth = env.depth + 1
+        let r = render_compiled(e, parent ?? empty_compiled(), mut env, mut out)
+        env.depth = env.depth - 1
+        let _ = try env.chain.pop()
+        env.protected = saved_protected
+        return r
+    }
+    render_nodes(e, c.nodes, mut env, mut out)
+}
+
+// Items a for loop walks: list items, map keys (or key/value pairs
+// when two variables are named), or the characters of a string.
+fn loop_items(value: Value, var_count: u64) -> Vec<Value> {
+    match value {
+        .List(xs) => xs.clone(),
+        .Map(m) => {
+            let out = Vec.new<Value>()
+            for key in sorted_keys(m) {
+                if var_count > 1 {
+                    let pair = Vec.new<Value>()
+                    pair.push(.Text(key.clone()))
+                    pair.push(m.lookup(key) ?? .Null)
+                    out.push(.List(pair))
+                } else {
+                    out.push(.Text(key.clone()))
+                }
+            }
+            out
+        },
+        .Text(s) => char_values(s),
+        .Safe(s) => char_values(s),
+        _ => Vec.new<Value>(),
+    }
+}
+
+fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
+    for node in nodes {
+        match node {
+            .Text(s) => out.push_str(s),
+            .Output(expr) => {
+                let r = eval_output(e, mut env, expr, mut out)
+                if r is .Err(msg) { return .Err(msg.clone()) }
+            },
+            .Set(name, expr) => {
+                let v = eval_expr(e, mut env, expr)
+                if v is .Err(msg) { return .Err(msg.clone()) }
+                env.locals.push((name.clone(), match v { .Ok(x) => x, .Err(_) => Value.Null }))
+            },
+            .SetBlock(name, filters, body) => {
+                let buf = std.bytes.Bytes.with_capacity(256)
+                let base = env.locals.len()
+                let r = render_nodes(e, body, mut env, mut buf)
+                loop {
+                    if env.locals.len() <= base { break }
+                    let _ = try env.locals.pop()
+                }
+                if r is .Err(msg) { return .Err(msg.clone()) }
+                let captured: Value = .Safe(buf.to_str() ?? "".clone())
+                let v = captured
+                for f in filters {
+                    let fr = apply_filter(e, mut env, v, f)
+                    if fr is .Err(msg) { return .Err(msg.clone()) }
+                    v = match fr { .Ok(pair) => pair.0, .Err(_) => Value.Null }
+                }
+                env.locals.push((name.clone(), v))
+            },
+            .MacroDef(name, params, body) => {
+                if !env.protected.contains(name) {
+                    env.macros.insert(name.clone(), macro_defn(params, body))
+                }
+            },
+            .FromImport(tpl_name, imports, with_context) => {
+                let spec = ImportSpec { tpl: tpl_name.clone(), names: imports.clone(), alias: "".clone(), with_context: with_context, is_namespace: false }
+                let r = register_import(e, mut env, spec)
+                if r is .Err(msg) { return .Err(msg.clone()) }
+            },
+            .ImportNs(tpl_name, alias, with_context) => {
+                let spec = ImportSpec { tpl: tpl_name.clone(), names: Vec.new<(str, str)>(), alias: alias.clone(), with_context: with_context, is_namespace: true }
+                let r = register_import(e, mut env, spec)
+                if r is .Err(msg) { return .Err(msg.clone()) }
+            },
+            .CallBlock(expr, caller_params, body) => {
+                let caller = macro_defn(Vec.new<(str, Expr, bool)>(), body)
+                caller.is_caller = true
+                caller.caller_params = caller_params.clone()
+                caller.caller_locals = env.locals.clone()
+                caller.caller_loops = env.loops.clone()
+                caller.caller_supers = env.supers.clone()
+                caller.caller_context = env.context.clone()
+                let saved_caller: Option<MacroDefn> = match env.macros.get_view("caller") {
+                    .Some(previous) => .Some(previous.to_owned()),
+                    .None => .None,
+                }
+                env.macros.insert("caller".clone(), caller)
+                let v = eval_expr(e, mut env, expr)
+                match saved_caller {
+                    .Some(previous) => env.macros.insert("caller".clone(), previous.clone()),
+                    .None => {
+                        let rest = Map.new<str, MacroDefn>()
+                        env.macros.for_each({ k, defn =>
+                            if k != "caller" { rest.insert(k.clone(), defn.clone()) }
+                        })
+                        env.macros = rest
+                    },
+                }
+                if v is .Err(msg) { return .Err(msg.clone()) }
+                write_value(mut out, match v { .Ok(x) => x, .Err(_) => Value.Null }, true)
+            },
+            .With(assignments, body) => {
+                let base = env.locals.len()
+                for assignment in assignments {
+                    let v = eval_expr(e, mut env, assignment.1)
+                    if v is .Err(msg) {
+                        loop {
+                            if env.locals.len() <= base { break }
+                            let _ = try env.locals.pop()
+                        }
+                        return .Err(msg.clone())
+                    }
+                    env.locals.push((assignment.0.clone(), match v { .Ok(x) => x, .Err(_) => Value.Null }))
+                }
+                let r = render_nodes(e, body, mut env, mut out)
+                loop {
+                    if env.locals.len() <= base { break }
+                    let _ = try env.locals.pop()
+                }
+                if r is .Err(msg) { return .Err(msg.clone()) }
+            },
+            .FilterBlock(filters, body) => {
+                let buf = std.bytes.Bytes.with_capacity(256)
+                let r = render_nodes(e, body, mut env, mut buf)
+                if r is .Err(msg) { return .Err(msg.clone()) }
+                let v: Value = .Safe(buf.to_str() ?? "".clone())
+                for f in filters {
+                    let fr = apply_filter(e, mut env, v, f)
+                    if fr is .Err(msg) { return .Err(msg.clone()) }
+                    v = match fr { .Ok(pair) => pair.0, .Err(_) => Value.Null }
+                }
+                write_value(mut out, v, is_safe(v))
+            },
+            .If(branches) => {
+                for br in branches {
+                    let take = br.1
+                    if !take {
+                        let cond = eval_expr(e, mut env, br.0)
+                        if cond is .Err(msg) { return .Err(msg.clone()) }
+                        take = truthy(match cond { .Ok(x) => x, .Err(_) => Value.Null })
+                    }
+                    if take {
+                        let r = render_nodes(e, br.2, mut env, mut out)
+                        if r is .Err(msg) { return .Err(msg.clone()) }
+                        break
+                    }
+                }
+            },
+            .For(vars, list_expr, body, else_body) => {
+                let items_r = eval_expr(e, mut env, list_expr)
+                if items_r is .Err(msg) { return .Err(msg.clone()) }
+                let items = loop_items(match items_r { .Ok(x) => x, .Err(_) => Value.Null }, vars.len())
+                if items.is_empty() {
+                    let r = render_nodes(e, else_body, mut env, mut out)
+                    if r is .Err(msg) { return .Err(msg.clone()) }
+                } else {
+                    let base = env.locals.len()
+                    let i: u64 = 0
+                    for item in items {
+                        if vars.len() == 1 {
+                            env.locals.push((vars[0].clone(), item.clone()))
+                        } else {
+                            let vi: u64 = 0
+                            for var_name in vars {
+                                let bound = match item {
+                                    .List(pair) => if vi < pair.len() { pair[vi].clone() } else { Value.Null },
+                                    _ => if vi == 0 { item.clone() } else { Value.Null },
+                                }
+                                env.locals.push((var_name.clone(), bound))
+                                vi = vi + 1
+                            }
+                        }
+                        env.loops.push(LoopState { index: i, len: items.len(), items: items.clone() })
+                        let r = render_nodes(e, body, mut env, mut out)
+                        let _ = try env.loops.pop()
+                        loop {
+                            if env.locals.len() <= base { break }
+                            let _ = try env.locals.pop()
+                        }
+                        if r is .Err(msg) { return .Err(msg.clone()) }
+                        i = i + 1
+                    }
+                }
+            },
+            .Include(exprs, ignore_missing, with_context) => {
+                let rendered = false
+                let last_name = "".clone()
+                for name_expr in exprs {
+                    let name_r = eval_expr(e, mut env, name_expr)
+                    if name_r is .Err(msg) { return .Err(msg.clone()) }
+                    let name = display(match name_r { .Ok(x) => x, .Err(_) => Value.Null })
+                    last_name = name.clone()
+                    let inc = e.compiled.get_view(name)
+                    if inc is .None { continue }
+                    // An include is its own template: macros it
+                    // defines do not leak back, block overrides of
+                    // the including page do not leak in, and super()
+                    // does not cross the boundary.
+                    let saved_macros = env.macros.clone()
+                    let saved_chain = env.chain.clone()
+                    let saved_supers = env.supers.clone()
+                    let saved_protected = env.protected.clone()
+                    let saved_context = env.context.clone()
+                    env.chain = Vec.new<Map<str, Vec<Node>>>()
+                    env.supers = Vec.new<BlockFrame>()
+                    env.protected = Vec.new<str>()
+                    if !with_context {
+                        env.context = Map.new<str, Value>()
+                        env.locals = Vec.new<(str, Value)>()
+                    }
+                    env.depth = env.depth + 1
+                    let r = render_compiled(e, inc ?? empty_compiled(), mut env, mut out)
+                    env.depth = env.depth - 1
+                    env.macros = saved_macros
+                    env.chain = saved_chain
+                    env.supers = saved_supers
+                    env.protected = saved_protected
+                    if !with_context {
+                        env.context = saved_context
+                    }
+                    if r is .Err(msg) { return .Err(msg.clone()) }
+                    rendered = true
+                    break
+                }
+                if !rendered && !ignore_missing {
+                    return .Err("include not found: ${last_name}")
+                }
+            },
+            .Block(name, body, required) => {
+                // Most-derived override wins; super() walks the rest
+                // of the chain and finally this default body.
+                let content = body.clone()
+                let frame_next = env.chain.len()
+                let has_super = false
+                let i: u64 = 0
+                loop {
+                    if i >= env.chain.len() { break }
+                    let found = env.chain[i].get_view(name)
+                    if found is .Some(nodes) {
+                        content = nodes.to_owned()
+                        frame_next = i + 1
+                        has_super = true
+                        break
+                    }
+                    i = i + 1
+                }
+                if required && !has_super {
+                    return .Err("block ${name} is required and was not overridden")
+                }
+                let saved_macros = env.macros.clone()
+                let saved_protected = env.protected.clone()
+                let base = env.locals.len()
+                env.protected = Vec.new<str>()
+                env.supers.push(BlockFrame { name: name.clone(), default_body: body.clone(), next_index: frame_next, has_super: has_super })
+                let r = render_nodes(e, content, mut env, mut out)
+                let _ = try env.supers.pop()
+                env.macros = saved_macros
+                env.protected = saved_protected
+                loop {
+                    if env.locals.len() <= base { break }
+                    let _ = try env.locals.pop()
+                }
+                if r is .Err(msg) { return .Err(msg.clone()) }
+            },
+        }
+    }
+    .Ok(())
 }

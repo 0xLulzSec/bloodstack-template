@@ -5,6 +5,44 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- `{{ super() }}` in block overrides, dynamic `{% extends layout %}`,
+  comments before `extends`, checked `{% endblock name %}`, duplicate
+  block detection, and `{% block name required %}`.
+- Call blocks with `caller()` (including caller arguments),
+  `{% import "tpl" as ns %}` namespace imports, imported macros
+  calling their home-template siblings, and `with`/`without context`
+  on imports and includes.
+- Macro `varargs`/`kwargs`; macro calls in any expression position
+  (arguments, `{% set %}`, `{% if %}`) returning safe markup
+  (new `Value.Safe` variant and `safe()` helper).
+- Child-template top-level imports and `{% set %}` available in
+  blocks; child macros shadow parent macros.
+- Includes with fallback name lists, `ignore missing`, and dynamic
+  names; include block overrides no longer leak across the boundary.
+- Expressions: arithmetic, `~`, chained comparisons, `in`,
+  `is defined`/`is none`, ternary form, list literals, indexing,
+  float literals, filters in any expression with expression
+  arguments, and unknown filters as errors.
+- `{% for %}...{% else %}`, map iteration and tuple unpacking,
+  `loop.depth`/`previtem`/`nextitem`/`cycle`, `{% set %}` blocks,
+  and `{% with %}`.
+- Filters: `abs`, `int`, `float`, `string`, `list`, `sort`,
+  `unique`, `sum`, `min`, `max`, `wordcount`, `striptags`.
+- UTF-8-correct `length`/`capitalize`/`upper`/`lower`/`title`/
+  `truncate`/`slugify` (previously `capitalize` on a multibyte
+  first letter panicked), negative-timestamp `date` handling with
+  `%a %A %b %B %e %I %p %j %%` directives, and tag-close delimiters
+  inside string literals.
+
+### Changed
+
+- Giving a macro parameter twice is now an error; extra arguments
+  collect into `varargs`/`kwargs` instead of erroring.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
