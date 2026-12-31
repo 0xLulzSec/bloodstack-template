@@ -317,7 +317,7 @@ pushed/popped in place instead of cloned per iteration.
 ```bash
 blood check
 blood test    # 68 tests
-blood run     # example app
+cd examples && blood run     # example app
 ```
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the
