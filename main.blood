@@ -14,7 +14,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     b.insert("admin", boolean(false))
     users.push(.Map(b))
     let c = ctx()
-    c.insert("title", text("Bloodstack"))
+    c.insert("title", text("Hello"))
     c.insert("users", list(users))
     let r = e.render("page", c)
     let out = match r { .Ok(v) => v, .Err(msg) => "error: ${msg}" }

@@ -1,7 +1,7 @@
 /// Template engine in pure Blood with autoescaping, inheritance, includes, loops, conditionals, and filters.
 Package {
     name: "bloodstack_template"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.28"
     entry: "bloodstack_template.main"
     caps: [.Stdio]
