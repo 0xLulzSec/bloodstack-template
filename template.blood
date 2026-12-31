@@ -7,8 +7,9 @@ namespace bloodstack_template
 // into a node tree with pre-parsed expressions and pre-parsed filters.
 // Rendering walks the tree writing into one growable byte buffer;
 // variable lookup borrows values instead of cloning them, loop state
-// is a small stack (no per-iteration map), and locals are pushed and
-// popped in place (no per-iteration clone of the scope).
+// is a small stack (no per-iteration map, and the item list is stored
+// once per loop rather than cloned per iteration), and locals are
+// pushed and popped in place (no per-iteration clone of the scope).
 
 pub enum Value {
     Null
@@ -31,23 +32,81 @@ pub fn list(items: Vec<Value>) -> Value { .List(items.clone()) }
 
 pub fn ctx() -> Map<str, Value> { Map.new<str, Value>() }
 
+// Resource budgets: a template source or rendered output above these
+// sizes is refused with an error instead of consuming unbounded
+// memory. Depth budgets (parse 200, render recursion 64) apply too.
+pub const MAX_TEMPLATE_SOURCE_BYTES: u64 = 1048576
+pub const MAX_TEMPLATE_OUTPUT_BYTES: u64 = 8388608
+// Total node renders per top-level render. Depth caps alone do not
+// stop exponential fan-out (a block or macro that renders itself
+// twice per level), so total work is budgeted too.
+pub const MAX_RENDER_STEPS: u64 = 10000000
+
+// Template names are registry keys, never filesystem paths. A name
+// that looks like a path traversal (dot or dot-dot segments, a
+// leading or trailing slash, an empty segment, a backslash, a drive
+// or scheme colon, or a control character) is rejected wherever a
+// name is resolved: render, include, extends, and import. That way a
+// dynamic include name taken from context data cannot reach a
+// template outside the naming scheme the application registered.
+pub fn valid_template_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 512 { return false }
+    if name.starts_with("/") || name.ends_with("/") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == 92 || b == 58 { return false }
+        i = i + 1
+    }
+    for segment in name.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
 // ---------- compiled representation ----------
 
 pub struct Engine {
     templates: Map<str, str>
     compiled: Map<str, Compiled>
+    strict: bool
 }
 
+// The default engine is lenient: an undefined variable or attribute
+// renders as empty text, is falsy, and iterates as empty. Strict
+// mode is opt-in (Engine.new_strict, Engine.set_strict, or the
+// render_strict helper): there, an undefined variable, attribute,
+// index, or loop field is a render error everywhere it is used,
+// except under `is defined` / `is not defined` and as the direct
+// input of the `default` filter, which keep working. An unknown
+// filter is an error in both modes.
 pub fn Engine.new() -> Engine {
-    Engine { templates: Map.new<str, str>(), compiled: Map.new<str, Compiled>() }
+    Engine { templates: Map.new<str, str>(), compiled: Map.new<str, Compiled>(), strict: false }
+}
+
+pub fn Engine.new_strict() -> Engine {
+    Engine { templates: Map.new<str, str>(), compiled: Map.new<str, Compiled>(), strict: true }
+}
+
+pub fn Engine.set_strict(mut e: Engine, on: bool) {
+    e.strict = on
 }
 
 pub fn Engine.add(mut e: Engine, name: str, source: str) {
     e.templates.insert(name.clone(), source.clone())
-    e.compiled.insert(name.clone(), parse_compiled(source))
+    if valid_template_name(name) {
+        e.compiled.insert(name.clone(), parse_compiled(source))
+    } else {
+        let bad = empty_compiled()
+        bad.error = "invalid template name: ${name}"
+        bad.source_len = source.len()
+        e.compiled.insert(name.clone(), bad)
+    }
 }
 
 pub fn Engine.render(e: Engine, name: str, context: Map<str, Value>) -> Result<str, str> {
+    if !valid_template_name(name) { return .Err("invalid template name: ${name}") }
     let c = e.compiled.get_view(name)
     if c is .None { return .Err("template not found: ${name}") }
     render_root(e, c ?? empty_compiled(), context)
@@ -59,6 +118,11 @@ pub fn Engine.render_str(e: Engine, source: str, context: Map<str, Value>) -> Re
 
 pub fn render(source: str, context: Map<str, Value>) -> Result<str, str> {
     let e = Engine.new()
+    e.render_str(source, context)
+}
+
+pub fn render_strict(source: str, context: Map<str, Value>) -> Result<str, str> {
+    let e = Engine.new_strict()
     e.render_str(source, context)
 }
 
@@ -74,10 +138,19 @@ fn render_root(e: Engine, c: Compiled, context: Map<str, Value>) -> Result<str, 
         protected: Vec.new<str>(),
         supers: Vec.new<BlockFrame>(),
         depth: 0,
+        strict: e.strict,
+        steps: 0,
+        loop_items: Vec.new<Vec<Value>>(),
     }
     let r = render_compiled(e, c, mut env, mut out)
     match r {
-        .Ok(_) => .Ok(out.to_str() ?? "".clone()),
+        .Ok(_) => {
+            let rendered = out.to_str() ?? "".clone()
+            if rendered.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+                return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+            }
+            .Ok(rendered)
+        },
         .Err(m) => .Err(m.clone()),
     }
 }
@@ -160,6 +233,7 @@ struct MacroDefn {
     caller_params: Vec<str>
     caller_locals: Vec<(str, Value)>
     caller_loops: Vec<LoopState>
+    caller_loop_items: Vec<Vec<Value>>
     caller_supers: Vec<BlockFrame>
     caller_context: Map<str, Value>
 }
@@ -174,6 +248,7 @@ fn macro_defn(params: Vec<(str, Expr, bool)>, body: Vec<Node>) -> MacroDefn {
         caller_params: Vec.new<str>(),
         caller_locals: Vec.new<(str, Value)>(),
         caller_loops: Vec.new<LoopState>(),
+        caller_loop_items: Vec.new<Vec<Value>>(),
         caller_supers: Vec.new<BlockFrame>(),
         caller_context: Map.new<str, Value>(),
     }
@@ -215,10 +290,12 @@ fn empty_compiled() -> Compiled {
     }
 }
 
+// Loop state is two counters. The item list itself lives once per
+// active loop on Env.loop_items (for loop.previtem/nextitem); it is
+// never cloned per iteration.
 struct LoopState {
     index: u64
     len: u64
-    items: Vec<Value>
 }
 
 struct BlockFrame {
@@ -243,6 +320,9 @@ struct Env {
     protected: Vec<str>
     supers: Vec<BlockFrame>
     depth: u64
+    strict: bool
+    steps: u64
+    loop_items: Vec<Vec<Value>>
 }
 
 fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
@@ -367,7 +447,12 @@ fn truthy(v: Value) -> bool {
     }
 }
 
-fn display(v: Value) -> str {
+fn display(v: Value) -> str { display_depth(v, 0) }
+
+// Host-supplied values can nest arbitrarily deep; rendering helpers
+// stop recursing past a fixed depth instead of overflowing the stack.
+fn display_depth(v: Value, depth: u64) -> str {
+    if depth > 128 { return "[object]".clone() }
     match v {
         .Null => "",
         .Bool(b) => if b { "true" } else { "false" },
@@ -377,7 +462,7 @@ fn display(v: Value) -> str {
         .Safe(s) => s.clone(),
         .List(xs) => {
             let parts = Vec.new<str>()
-            for x in xs { parts.push(display(x)) }
+            for x in xs { parts.push(display_depth(x, depth + 1)) }
             std.text.join(parts, ", ")
         },
         .Map(_) => "[object]",
@@ -411,9 +496,33 @@ fn escape_html(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
+// Escape a value for output: safe markup passes through unchanged
+// (escaping is idempotent on it), text is escaped, and a list is
+// escaped item by item so safe items are not escaped twice.
+fn escape_value(v: Value) -> str { escape_value_depth(v, 0) }
+
+fn escape_value_depth(v: Value, depth: u64) -> str {
+    if depth > 128 { return "[object]".clone() }
+    match v {
+        .Safe(s) => s.clone(),
+        .Text(s) => escape_html(s),
+        .List(xs) => {
+            let parts = Vec.new<str>()
+            for x in xs { parts.push(escape_value_depth(x, depth + 1)) }
+            std.text.join(parts, ", ")
+        },
+        _ => escape_html(display_depth(v, depth)),
+    }
+}
+
 // Write a value straight into the output buffer, no intermediate string
 // for the common Text/Int/Bool cases. Safe values are never escaped.
 fn write_value(mut out: std.bytes.Bytes, v: Value, raw: bool) {
+    write_value_depth(mut out, v, raw, 0)
+}
+
+fn write_value_depth(mut out: std.bytes.Bytes, v: Value, raw: bool, depth: u64) {
+    if depth > 128 { out.push_str("[object]"); return }
     match v {
         .Null => {},
         .Bool(b) => out.push_str(if b { "true" } else { "false" }),
@@ -425,7 +534,7 @@ fn write_value(mut out: std.bytes.Bytes, v: Value, raw: bool) {
             let i: u64 = 0
             for x in xs {
                 if i > 0 { out.push_str(", ") }
-                write_value(mut out, x, raw)
+                write_value_depth(mut out, x, raw, depth + 1)
                 i = i + 1
             }
         },
@@ -538,7 +647,10 @@ fn to_number(v: Value) -> Option<f64> {
     }
 }
 
-fn value_eq(a: Value, b: Value) -> bool {
+fn value_eq(a: Value, b: Value) -> bool { value_eq_depth(a, b, 0) }
+
+fn value_eq_depth(a: Value, b: Value, depth: u64) -> bool {
+    if depth > 128 { return false }
     let na = to_number(a)
     let nb = to_number(b)
     let a_numeric = match a { .Int(_) => true, .Float(_) => true, _ => false }
@@ -555,7 +667,7 @@ fn value_eq(a: Value, b: Value) -> bool {
                 let i: u64 = 0
                 loop {
                     if i >= xs.len() { break }
-                    if !value_eq(xs[i], ys[i]) { return false }
+                    if !value_eq_depth(xs[i], ys[i], depth + 1) { return false }
                     i = i + 1
                 }
                 true
@@ -797,11 +909,12 @@ fn json_escape_into(mut buf: std.bytes.Bytes, s: str) {
 
 fn json_encode(v: Value) -> str {
     let buf = std.bytes.Bytes.with_capacity(64)
-    json_into(mut buf, v)
+    json_into_depth(mut buf, v, 0)
     buf.to_str() ?? "null".clone()
 }
 
-fn json_into(mut buf: std.bytes.Bytes, v: Value) {
+fn json_into_depth(mut buf: std.bytes.Bytes, v: Value, depth: u64) {
+    if depth > 128 { buf.push_str("null"); return }
     match v {
         .Null => buf.push_str("null"),
         .Bool(b) => buf.push_str(if b { "true" } else { "false" }),
@@ -814,7 +927,7 @@ fn json_into(mut buf: std.bytes.Bytes, v: Value) {
             let i: u64 = 0
             for x in xs {
                 if i > 0 { buf.push_byte(44) }
-                json_into(mut buf, x)
+                json_into_depth(mut buf, x, depth + 1)
                 i = i + 1
             }
             buf.push_byte(93)
@@ -827,7 +940,7 @@ fn json_into(mut buf: std.bytes.Bytes, v: Value) {
                 first = false
                 json_escape_into(mut buf, k)
                 buf.push_byte(58)
-                json_into(mut buf, val)
+                json_into_depth(mut buf, val, depth + 1)
             })
             buf.push_byte(125)
         },
@@ -913,14 +1026,24 @@ fn filter_arg(e: Engine, mut env: Env, args: Vec<Expr>, index: u64, fallback: Va
 }
 
 // Apply one filter. Returns (value, raw); a safe input stays safe
-// through text transforms, matching Jinja Markup behaviour.
+// through text transforms, matching Jinja Markup behaviour, and any
+// new text a filter mixes into safe markup (a join separator or
+// item, a replace argument) is escaped first unless it is itself
+// safe. Escaping safe markup is a no-op, so escape is idempotent.
 fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
     let was_safe = is_safe(v)
     match filter {
-        .Raw => .Ok((v.clone(), true)),
+        .Raw => match v {
+            // Marking text safe is a value change, not just an output
+            // flag, so later filters see the safe type and escape
+            // anything they mix in.
+            .Text(t) => .Ok((.Safe(t.clone()), true)),
+            .Safe(_) => .Ok((v.clone(), true)),
+            _ => .Ok((v.clone(), true)),
+        },
         .Escape => {
             if was_safe { return .Ok((v.clone(), true)) }
-            .Ok((.Safe(escape_html(display(v))), true))
+            .Ok((.Safe(escape_value(v)), true))
         },
         .Upper => .Ok((text_or_safe(case_map(display(v), true), was_safe), was_safe)),
         .Lower => .Ok((text_or_safe(case_map(display(v), false), was_safe), was_safe)),
@@ -954,26 +1077,59 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
         .Join(args) => {
             let sep_r = filter_arg(e, mut env, args, 0, .Text(", ".clone()))
             if sep_r is .Err(msg) { return .Err(msg.clone()) }
-            let sep = display(match sep_r { .Ok(x) => x, .Err(_) => Value.Null })
+            let sep_value = match sep_r { .Ok(x) => x, .Err(_) => Value.Null }
+            let sep = match sep_value {
+                .Text(t) => escape_html(t),
+                .Safe(t) => t.clone(),
+                _ => return .Err("join separator must be a string".clone()),
+            }
+            // Items and separator are escaped unless already safe,
+            // and the joined result is safe markup: nothing is
+            // escaped twice and nothing unsafe slips through.
             let parts = Vec.new<str>()
-            if v is .List(xs) { for x in xs { parts.push(display(x)) } }
-            .Ok((.Text(std.text.join(parts, sep)), false))
+            match v {
+                .List(xs) => { for x in xs { parts.push(escape_value(x)) } },
+                .Map(m) => { for k in sorted_keys(m) { parts.push(escape_html(k)) } },
+                .Text(t) => { for x in char_values(t) { parts.push(escape_value(x)) } },
+                .Safe(t) => { for x in char_values_safe(t, true) { parts.push(escape_value(x)) } },
+                _ => return .Err("join needs a list, map, or string".clone()),
+            }
+            .Ok((.Safe(std.text.join(parts, sep)), true))
         },
         .Date(args) => {
             let fmt_r = filter_arg(e, mut env, args, 0, .Text("%Y-%m-%d".clone()))
             if fmt_r is .Err(msg) { return .Err(msg.clone()) }
-            let fmt = display(match fmt_r { .Ok(x) => x, .Err(_) => Value.Null })
-            let secs = match v { .Int(n) => n, .Float(f) => f.to_i64(), _ => 0 }
+            let fmt_value = match fmt_r { .Ok(x) => x, .Err(_) => Value.Null }
+            let fmt = match fmt_value {
+                .Text(t) => t.clone(),
+                .Safe(t) => t.clone(),
+                _ => return .Err("date format must be a string".clone()),
+            }
+            let secs = match v {
+                .Int(n) => n,
+                .Float(f) => f.to_i64(),
+                _ => return .Err("date filter needs a unix timestamp number".clone()),
+            }
             .Ok((.Text(format_date(secs, fmt)), false))
         },
         .Truncate(args) => {
             let n_r = filter_arg(e, mut env, args, 0, .Int(255))
             if n_r is .Err(msg) { return .Err(msg.clone()) }
             let n_val = match n_r { .Ok(x) => x, .Err(_) => Value.Null }
-            let n = match n_val { .Int(x) => if x < 0 { 0 } else { x.to_u64() }, _ => 255 }
+            let n = match n_val {
+                .Int(x) => if x < 0 {
+                    return .Err("truncate length must be a non-negative integer".clone())
+                } else { x.to_u64() },
+                _ => return .Err("truncate length must be a non-negative integer".clone()),
+            }
             let end_r = filter_arg(e, mut env, args, 1, .Text("...".clone()))
             if end_r is .Err(msg) { return .Err(msg.clone()) }
-            let end = display(match end_r { .Ok(x) => x, .Err(_) => Value.Null })
+            let end_value = match end_r { .Ok(x) => x, .Err(_) => Value.Null }
+            let end = match end_value {
+                .Text(t) => if was_safe { escape_html(t) } else { t.clone() },
+                .Safe(t) => t.clone(),
+                _ => return .Err("truncate ending must be a string".clone()),
+            }
             .Ok((text_or_safe(truncate_str(display(v), n, end), was_safe), was_safe))
         },
         .UrlEncode => .Ok((.Text(url_encode(display(v))), false)),
@@ -982,33 +1138,68 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
         .Number(args) => {
             let d_r = filter_arg(e, mut env, args, 0, .Int(0))
             if d_r is .Err(msg) { return .Err(msg.clone()) }
+            if to_number(v) is .None {
+                return .Err("number filter needs a number".clone())
+            }
             let d_val = match d_r { .Ok(x) => x, .Err(_) => Value.Null }
-            let d = match d_val { .Int(x) => if x < 0 { 0 } else if x > 6 { 6 } else { x.to_u64() }, _ => 0 }
+            let d = match d_val {
+                .Int(x) => if x < 0 || x > 6 {
+                    return .Err("number decimals must be an integer from 0 to 6".clone())
+                } else { x.to_u64() },
+                _ => return .Err("number decimals must be an integer from 0 to 6".clone()),
+            }
             .Ok((.Text(number_format(v, d)), false))
         },
         .Replace(args) => {
             let from_r = filter_arg(e, mut env, args, 0, .Text("".clone()))
             if from_r is .Err(msg) { return .Err(msg.clone()) }
-            let from = display(match from_r { .Ok(x) => x, .Err(_) => Value.Null })
+            let from_value = match from_r { .Ok(x) => x, .Err(_) => Value.Null }
             let to_r = filter_arg(e, mut env, args, 1, .Text("".clone()))
             if to_r is .Err(msg) { return .Err(msg.clone()) }
-            let to = display(match to_r { .Ok(x) => x, .Err(_) => Value.Null })
-            if from.is_empty() { return .Ok((v.clone(), was_safe)) }
+            let to_value = match to_r { .Ok(x) => x, .Err(_) => Value.Null }
+            // On safe markup both arguments are escaped first (unless
+            // themselves safe), so a replacement cannot inject markup
+            // and a search for "<" matches its escaped form.
+            let from = match from_value {
+                .Text(t) => if was_safe { escape_html(t) } else { t.clone() },
+                .Safe(t) => t.clone(),
+                _ => return .Err("replace arguments must be strings".clone()),
+            }
+            let to = match to_value {
+                .Text(t) => if was_safe { escape_html(t) } else { t.clone() },
+                .Safe(t) => t.clone(),
+                _ => return .Err("replace arguments must be strings".clone()),
+            }
+            if from.is_empty() {
+                return .Err("replace needs a non-empty search string".clone())
+            }
             .Ok((text_or_safe(display(v).replace(from, to), was_safe), was_safe))
         },
         .First => match v {
-            .List(xs) => .Ok((if xs.is_empty() { .Null } else { xs[0].clone() }, false)),
+            .List(xs) => {
+                let item = if xs.is_empty() { Value.Null } else { xs[0].clone() }
+                .Ok((item.clone(), is_safe(item)))
+            },
             .Text(s) => .Ok((first_char_value(s, false), false)),
             .Safe(s) => .Ok((first_char_value(s, true), true)),
             _ => .Ok((Value.Null, false)),
         },
         .Last => match v {
-            .List(xs) => .Ok((if xs.is_empty() { .Null } else { xs[xs.len() - 1].clone() }, false)),
+            .List(xs) => {
+                let item = if xs.is_empty() { Value.Null } else { xs[xs.len() - 1].clone() }
+                .Ok((item.clone(), is_safe(item)))
+            },
             .Text(s) => .Ok((last_char_value(s, false), false)),
             .Safe(s) => .Ok((last_char_value(s, true), true)),
             _ => .Ok((Value.Null, false)),
         },
-        .Reverse => .Ok((reverse_value(v), was_safe)),
+        .Reverse => match v {
+            // Reversing escaped markup would corrupt its entities,
+            // so the reversed text is plain text and is escaped on
+            // output like any other string.
+            .Safe(t) => .Ok((.Text(reverse_text(t)), false)),
+            _ => .Ok((reverse_value(v), false)),
+        },
         .Abs => match v {
             .Int(n) => .Ok((.Int(if n < 0 { 0 - n } else { n }), false)),
             .Float(f) => .Ok((.Float(if f < 0.0 { 0.0 - f } else { f }), false)),
@@ -1019,11 +1210,11 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
             .Ok((.Int(n.to_i64()), false))
         },
         .FloatConv => .Ok((.Float(to_number(v) ?? 0.0), false)),
-        .StringConv => .Ok((.Text(display(v)), false)),
+        .StringConv => .Ok((text_or_safe(display(v), was_safe), was_safe)),
         .ListConv => match v {
             .List(_) => .Ok((v.clone(), false)),
             .Text(s) => .Ok((.List(char_values(s)), false)),
-            .Safe(s) => .Ok((.List(char_values(s)), false)),
+            .Safe(s) => .Ok((.List(char_values_safe(s, true)), false)),
             .Map(m) => {
                 let keys = Vec.new<Value>()
                 for k in sorted_keys(m) { keys.push(.Text(k.clone())) }
@@ -1059,8 +1250,14 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
             },
             _ => .Ok((.Int(0), false)),
         },
-        .Min => .Ok((min_max_value(v, true), false)),
-        .Max => .Ok((min_max_value(v, false), false)),
+        .Min => {
+            let item = min_max_value(v, true)
+            .Ok((item.clone(), is_safe(item)))
+        },
+        .Max => {
+            let item = min_max_value(v, false)
+            .Ok((item.clone(), is_safe(item)))
+        },
         .WordCount => {
             let n: u64 = 0
             for word in display(v).split(" ") {
@@ -1087,13 +1284,15 @@ fn last_char_value(s: str, safe_flag: bool) -> Value {
     text_or_safe(s[start..s.len()].clone(), safe_flag)
 }
 
-fn char_values(s: str) -> Vec<Value> {
+fn char_values(s: str) -> Vec<Value> { char_values_safe(s, false) }
+
+fn char_values_safe(s: str, safe_flag: bool) -> Vec<Value> {
     let out = Vec.new<Value>()
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let decoded = decode_cp(s, i)
-        out.push(.Text(s[i..i + decoded.1].clone()))
+        out.push(text_or_safe(s[i..i + decoded.1].clone(), safe_flag))
         i = i + decoded.1
     }
     out
@@ -1274,7 +1473,14 @@ fn expr_ternary(mut p: ExprParser) -> Expr {
             p.message = "expected else in conditional expression".clone()
             return value
         }
+        p.depth = p.depth + 1
+        if p.depth > 200 {
+            p.failed = true
+            p.message = "expression nested too deep".clone()
+            return value
+        }
         let other = expr_ternary(mut p)
+        p.depth = p.depth - 1
         let parts = Vec.new<Expr>()
         parts.push(value)
         parts.push(cond)
@@ -1312,8 +1518,15 @@ fn expr_not(mut p: ExprParser) -> Expr {
     if expr_eat_word(mut p, "not") {
         // "not in" is handled by the comparison level, but a leading
         // not here binds to the whole comparison: not a in b.
+        p.depth = p.depth + 1
+        if p.depth > 200 {
+            p.failed = true
+            p.message = "expression nested too deep".clone()
+            return .Lit(.Null)
+        }
         let inner = Vec.new<Expr>()
         inner.push(expr_not(mut p))
+        p.depth = p.depth - 1
         return .Not(inner)
     }
     expr_comparison(mut p)
@@ -1396,7 +1609,14 @@ fn expr_comparison(mut p: ExprParser) -> Expr {
 
 fn expr_additive(mut p: ExprParser) -> Expr {
     let value = expr_multiplicative(mut p)
+    let terms: u64 = 0
     loop {
+        terms = terms + 1
+        if terms > 1000 {
+            p.failed = true
+            p.message = "expression nested too deep".clone()
+            return value
+        }
         let b = expr_peek(mut p)
         if b == 43 || b == 45 || b == 126 {
             p.pos = p.pos + 1
@@ -1414,7 +1634,14 @@ fn expr_additive(mut p: ExprParser) -> Expr {
 
 fn expr_multiplicative(mut p: ExprParser) -> Expr {
     let value = expr_unary(mut p)
+    let terms: u64 = 0
     loop {
+        terms = terms + 1
+        if terms > 1000 {
+            p.failed = true
+            p.message = "expression nested too deep".clone()
+            return value
+        }
         let op = "".clone()
         if expr_eat(mut p, "//") { op = "//".clone() }
         else if expr_eat(mut p, "**") { op = "**".clone() }
@@ -1450,14 +1677,29 @@ fn expr_unary(mut p: ExprParser) -> Expr {
             }
             return expr_postfix_value(mut p, move negated)
         }
+        p.depth = p.depth + 1
+        if p.depth > 200 {
+            p.failed = true
+            p.message = "expression nested too deep".clone()
+            return .Lit(.Null)
+        }
         let parts = Vec.new<Expr>()
         parts.push(.Lit(.Int(0)))
         parts.push(expr_unary(mut p))
+        p.depth = p.depth - 1
         return .Bin("-".clone(), parts)
     }
     if b == 43 {
         p.pos = p.pos + 1
-        return expr_unary(mut p)
+        p.depth = p.depth + 1
+        if p.depth > 200 {
+            p.failed = true
+            p.message = "expression nested too deep".clone()
+            return .Lit(.Null)
+        }
+        let inner = expr_unary(mut p)
+        p.depth = p.depth - 1
+        return inner
     }
     expr_postfix(mut p)
 }
@@ -1472,6 +1714,11 @@ fn expr_postfix_value(mut p: ExprParser, move start: Expr) -> Expr {
     let value = start
     let filters = Vec.new<Filter>()
     loop {
+        if filters.len() > 200 {
+            p.failed = true
+            p.message = "expression nested too deep".clone()
+            return value
+        }
         expr_skip_ws(mut p)
         if p.pos >= p.src.len() || p.src.byte(p.pos) != 124 { break }
         p.pos = p.pos + 1
@@ -1513,6 +1760,20 @@ fn expr_filter(mut p: ExprParser) -> Filter {
         }
         p.pos = p.pos + 1
     }
+    // Argument counts are validated at compile time: an argument a
+    // filter does not take is an error, never silently ignored.
+    let arity = filter_arity(name)
+    if arity is .Some(range) {
+        if args.len() < range.0 || args.len() > range.1 {
+            p.failed = true
+            p.message = if range.0 == range.1 {
+                "filter ${name} takes ${range.0} argument(s), got ${args.len()}"
+            } else {
+                "filter ${name} takes ${range.0} to ${range.1} argument(s), got ${args.len()}"
+            }
+            return .Raw
+        }
+    }
     let known = filter_by_name(name, args)
     match known {
         .Some(f) => f,
@@ -1522,6 +1783,24 @@ fn expr_filter(mut p: ExprParser) -> Filter {
             .Raw
         },
     }
+}
+
+// (min, max) argument counts per filter; .None for an unknown name.
+fn filter_arity(name: str) -> Option<(u64, u64)> {
+    if name == "default" || name == "d" || name == "join" || name == "date" || name == "number" {
+        return .Some((0, 1))
+    }
+    if name == "truncate" { return .Some((0, 2)) }
+    if name == "replace" { return .Some((2, 2)) }
+    let zero = ["raw", "safe", "escape", "e", "upper", "lower", "capitalize",
+        "title", "trim", "length", "len", "count", "urlencode", "json",
+        "tojson", "slugify", "first", "last", "reverse", "abs", "int",
+        "float", "string", "list", "sort", "unique", "sum", "min", "max",
+        "wordcount", "striptags"]
+    for known in zero {
+        if name == known { return .Some((0, 0)) }
+    }
+    .None
 }
 
 fn filter_by_name(name: str, args: Vec<Expr>) -> Option<Filter> {
@@ -1866,7 +2145,7 @@ fn resolve_path(mut env: Env, parts: Vec<str>) -> Option<Value> {
 
 fn loop_value(mut env: Env, parts: Vec<str>) -> Option<Value> {
     if env.loops.is_empty() || parts.len() < 2 { return .None }
-    let top = env.loops[env.loops.len() - 1].clone()
+    let top = env.loops[env.loops.len() - 1]
     let field = parts[1]
     if field == "index" { return .Some(.Int((top.index + 1).to_i64())) }
     if field == "index0" { return .Some(.Int(top.index.to_i64())) }
@@ -1879,13 +2158,24 @@ fn loop_value(mut env: Env, parts: Vec<str>) -> Option<Value> {
     if field == "depth0" { return .Some(.Int((env.loops.len() - 1).to_i64())) }
     if field == "previtem" {
         if top.index == 0 { return .Some(.Null) }
-        return .Some(top.items[top.index - 1].clone())
+        return .Some(env.loop_items[env.loop_items.len() - 1][top.index - 1].clone())
     }
     if field == "nextitem" {
         if top.index + 1 >= top.len { return .Some(.Null) }
-        return .Some(top.items[top.index + 1].clone())
+        return .Some(env.loop_items[env.loop_items.len() - 1][top.index + 1].clone())
     }
     .None
+}
+
+fn path_defined(mut env: Env, parts: Vec<str>) -> bool {
+    if !parts.is_empty() && parts[0] == "loop" && loop_value(mut env, parts).is_some() {
+        return true
+    }
+    resolve_path(mut env, parts).is_some()
+}
+
+fn undefined_error(parts: Vec<str>) -> str {
+    "undefined variable: ${std.text.join(parts, ".")}"
 }
 
 fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
@@ -1896,7 +2186,14 @@ fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
                 let lv = loop_value(mut env, parts)
                 if lv is .Some(v) { return .Ok(v.clone()) }
             }
-            .Ok(resolve_path(mut env, parts) ?? .Null)
+            match resolve_path(mut env, parts) {
+                .Some(v) => .Ok(v.clone()),
+                .None => if env.strict {
+                    .Err(undefined_error(parts))
+                } else {
+                    .Ok(Value.Null)
+                },
+            }
         },
         .Not(inner) => {
             let v = eval_expr(e, mut env, inner[0])
@@ -1929,13 +2226,7 @@ fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
         .Bin(op, parts) => eval_bin(e, mut env, op, parts),
         .Defined(inner, negated) => {
             let defined = match inner[0] {
-                .Path(parts) => {
-                    if !parts.is_empty() && parts[0] == "loop" {
-                        loop_value(mut env, parts).is_some()
-                    } else {
-                        resolve_path(mut env, parts).is_some()
-                    }
-                },
+                .Path(parts) => path_defined(mut env, parts),
                 _ => {
                     let v = eval_expr(e, mut env, inner[0])
                     if v is .Err(msg) { return .Err(msg.clone()) }
@@ -1963,6 +2254,21 @@ fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
             .Ok(pair.0.clone())
         },
         .Call(name, args) => {
+            if name == "loop.cycle" {
+                if env.loops.is_empty() {
+                    return .Err("loop.cycle called outside a loop".clone())
+                }
+                if args.is_empty() {
+                    return .Err("loop.cycle needs at least one argument".clone())
+                }
+                for arg in args {
+                    if !arg.0.is_empty() {
+                        return .Err("loop.cycle takes positional arguments only".clone())
+                    }
+                }
+                let top = env.loops[env.loops.len() - 1]
+                return eval_expr(e, mut env, args[top.index % args.len()].1)
+            }
             let r = render_macro_call(e, mut env, name, args)
             if r is .Err(msg) { return .Err(msg.clone()) }
             .Ok(.Safe(match r { .Ok(v) => v, .Err(_) => "".clone() }))
@@ -1972,6 +2278,25 @@ fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
 
 fn matches_null(v: Value) -> bool {
     match v { .Null => true, _ => false }
+}
+
+// Concatenation: when either side is safe markup, the other side is
+// escaped (unless itself safe) and the result stays safe, so safe
+// markup is never escaped twice and plain text never slips through
+// unescaped. Two plain sides stay plain and escape on output.
+fn concat_values(a: Value, b: Value) -> Result<Value, str> {
+    if is_safe(a) || is_safe(b) {
+        let joined = "${escape_value(a)}${escape_value(b)}"
+        if joined.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+        }
+        return .Ok(.Safe(joined))
+    }
+    let joined = "${display(a)}${display(b)}"
+    if joined.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+        return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+    }
+    .Ok(.Text(joined))
 }
 
 fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value, str> {
@@ -1990,19 +2315,18 @@ fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value,
     if b_r is .Err(msg) { return .Err(msg.clone()) }
     let b = match b_r { .Ok(x) => x, .Err(_) => Value.Null }
     if op == "~" {
-        let joined = "${display(a)}${display(b)}"
-        if is_safe(a) && is_safe(b) { return .Ok(.Safe(joined)) }
-        return .Ok(.Text(joined))
+        return concat_values(a, b)
     }
     if op == "+" {
         let a_text = match a { .Text(_) => true, .Safe(_) => true, _ => false }
         let b_text = match b { .Text(_) => true, .Safe(_) => true, _ => false }
         if a_text && b_text {
-            let joined = "${display(a)}${display(b)}"
-            if is_safe(a) && is_safe(b) { return .Ok(.Safe(joined)) }
-            return .Ok(.Text(joined))
+            return concat_values(a, b)
         }
         if a is .List(xs) && b is .List(ys) {
+            if xs.len() + ys.len() > 1000000 {
+                return .Err("list concatenation exceeds 1000000 item budget".clone())
+            }
             let out = Vec.new<Value>()
             for x in xs { out.push(x.clone()) }
             for y in ys { out.push(y.clone()) }
@@ -2046,6 +2370,12 @@ fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value,
         return .Ok(.Float(xv - q.to_f64() * yv))
     }
     if op == "**" {
+        if yv > 1000.0 || yv < -1000.0 {
+            return .Err("exponent magnitude exceeds 1000 budget".clone())
+        }
+        if xv == 0.0 && yv < 0.0 {
+            return .Err("division by zero".clone())
+        }
         let result: f64 = 1.0
         let exp = yv.to_i64()
         if exp >= 0 {
@@ -2070,16 +2400,32 @@ fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value,
 }
 
 fn eval_filtered(e: Engine, mut env: Env, expr: Expr, filters: Vec<Filter>) -> Result<(Value, bool), str> {
-    let v_r = eval_expr(e, mut env, expr)
-    if v_r is .Err(msg) { return .Err(msg.clone()) }
-    let v = match v_r { .Ok(x) => x, .Err(_) => Value.Null }
+    // In strict mode the default filter still rescues an undefined
+    // path it is applied to directly; any other filter on an
+    // undefined value is an error, as is a default further down a
+    // chain after another filter already consumed the value.
+    let rescued = false
+    if env.strict && !filters.is_empty() && filters[0] is .Default(_) {
+        if expr is .Path(parts) && !path_defined(mut env, parts) {
+            rescued = true
+        }
+    }
+    let v = Value.Null
+    if !rescued {
+        let v_r = eval_expr(e, mut env, expr)
+        if v_r is .Err(msg) { return .Err(msg.clone()) }
+        v = match v_r { .Ok(x) => x, .Err(_) => Value.Null }
+    }
     let raw = is_safe(v)
     for f in filters {
         let r = apply_filter(e, mut env, v, f)
         if r is .Err(msg) { return .Err(msg.clone()) }
         let pair = match r { .Ok(x) => x, .Err(_) => (Value.Null, false) }
         v = pair.0
-        if pair.1 { raw = true }
+        // The raw flag describes the current value only; a filter
+        // that returns plain text clears it, so an earlier raw in
+        // the chain cannot mark later plain text as safe.
+        raw = pair.1
     }
     .Ok((v, raw))
 }
@@ -2097,6 +2443,9 @@ fn eval_output(e: Engine, mut env: Env, expr: Expr, mut out: std.bytes.Bytes) ->
             }
             let r = resolve_path(mut env, parts)
             if r is .Some(v) { write_value(mut out, v, false) }
+            if r is .None && env.strict {
+                return .Err(undefined_error(parts))
+            }
             return .Ok(1)
         },
         .Lit(v) => {
@@ -2114,6 +2463,7 @@ fn eval_output(e: Engine, mut env: Env, expr: Expr, mut out: std.bytes.Bytes) ->
 
 // Render the parent version of the block currently being rendered.
 fn render_super(e: Engine, mut env: Env) -> Result<str, str> {
+    if env.depth >= 64 { return .Err("template recursion too deep".clone()) }
     if env.supers.is_empty() {
         return .Err("super() called outside a block".clone())
     }
@@ -2140,7 +2490,9 @@ fn render_super(e: Engine, mut env: Env) -> Result<str, str> {
     let buf = std.bytes.Bytes.with_capacity(256)
     let saved_macros = env.macros.clone()
     env.supers.push(BlockFrame { name: frame.name.clone(), default_body: frame.default_body.clone(), next_index: next_index, has_super: body_has_super })
+    env.depth = env.depth + 1
     let r = render_nodes(e, body, mut env, mut buf)
+    env.depth = env.depth - 1
     let _ = try env.supers.pop()
     env.macros = saved_macros
     if r is .Err(msg) { return .Err(msg.clone()) }
@@ -2151,15 +2503,6 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
     if name == "super" {
         if !args.is_empty() { return .Err("super() takes no arguments".clone()) }
         return render_super(e, mut env)
-    }
-    if name == "loop.cycle" {
-        if env.loops.is_empty() { return .Err("loop.cycle called outside a loop".clone()) }
-        if args.is_empty() { return .Err("loop.cycle needs at least one argument".clone()) }
-        let top = env.loops[env.loops.len() - 1].clone()
-        let pick = args[top.index % args.len()].1.clone()
-        let v = eval_expr(e, mut env, pick)
-        if v is .Err(msg) { return .Err(msg.clone()) }
-        return .Ok(display(match v { .Ok(x) => x, .Err(_) => Value.Null }))
     }
     if env.depth >= 64 { return .Err("template recursion too deep".clone()) }
     let def: MacroDefn = match env.macros.get_view(name) {
@@ -2219,6 +2562,9 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
             value = match v { .Ok(x) => x, .Err(_) => Value.Null }
             filled = true
         }
+        if !filled && !p.2 && env.strict {
+            return .Err("macro ${name}: argument ${p.0} is undefined")
+        }
         if !filled && p.2 {
             // Defaults evaluate in the caller's scope, with earlier
             // parameters already bound so b=a works.
@@ -2255,6 +2601,7 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
     // the body are already escaped as they render.
     let saved_locals = env.locals.clone()
     let saved_loops = env.loops.clone()
+    let saved_loop_items = env.loop_items.clone()
     let saved_supers = env.supers.clone()
     let saved_context = env.context.clone()
     let saved_macros = env.macros.clone()
@@ -2262,6 +2609,7 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
     def.home.for_each({ k, v => env.macros.insert(k.clone(), v.clone()) })
     env.locals = macro_locals
     env.loops = Vec.new<LoopState>()
+    env.loop_items = Vec.new<Vec<Value>>()
     env.supers = Vec.new<BlockFrame>()
     env.protected = Vec.new<str>()
     if !def.with_context {
@@ -2273,6 +2621,7 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
     env.depth = env.depth - 1
     env.locals = saved_locals
     env.loops = saved_loops
+    env.loop_items = saved_loop_items
     env.supers = saved_supers
     env.context = saved_context
     env.macros = saved_macros
@@ -2290,8 +2639,12 @@ fn render_caller(e: Engine, mut env: Env, def: MacroDefn, args: Vec<(str, Expr)>
         if v is .Err(msg) { return .Err(msg.clone()) }
         positional.push((match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
     }
+    if env.strict && positional.len() < def.caller_params.len() {
+        return .Err("caller argument ${def.caller_params[positional.len()]} is undefined")
+    }
     let saved_locals = env.locals.clone()
     let saved_loops = env.loops.clone()
+    let saved_loop_items = env.loop_items.clone()
     let saved_supers = env.supers.clone()
     let saved_context = env.context.clone()
     env.locals = def.caller_locals.clone()
@@ -2302,6 +2655,7 @@ fn render_caller(e: Engine, mut env: Env, def: MacroDefn, args: Vec<(str, Expr)>
         i = i + 1
     }
     env.loops = def.caller_loops.clone()
+    env.loop_items = def.caller_loop_items.clone()
     env.supers = def.caller_supers.clone()
     env.context = def.caller_context.clone()
     env.depth = env.depth + 1
@@ -2310,6 +2664,7 @@ fn render_caller(e: Engine, mut env: Env, def: MacroDefn, args: Vec<(str, Expr)>
     env.depth = env.depth - 1
     env.locals = saved_locals
     env.loops = saved_loops
+    env.loop_items = saved_loop_items
     env.supers = saved_supers
     env.context = saved_context
     if r is .Err(msg) { return .Err(msg.clone()) }
@@ -2481,11 +2836,17 @@ fn skip_leading_comments(src: str) -> u64 {
 }
 
 fn parse_compiled(src: str) -> Compiled {
+    if src.len() > MAX_TEMPLATE_SOURCE_BYTES {
+        let bad = empty_compiled()
+        bad.error = "template source exceeds ${MAX_TEMPLATE_SOURCE_BYTES} byte budget".clone()
+        bad.source_len = src.len()
+        return bad
+    }
     let start = skip_leading_comments(src)
     let rest = src[start..src.len()]
     if rest.starts_with("{%") {
-        let tag_end = find_tag_close(rest, 2, "%}") ?? 0
-        let inner = tag_inner(rest[2..tag_end]).0
+        let tag_end = find_tag_close(rest, 2, "%}") ?? rest.len()
+        let inner = if tag_end >= 2 { tag_inner(rest[2..tag_end]).0 } else { "".clone() }
         if inner.starts_with("extends ") {
             let parent_text = inner[8..inner.len()].trim()
             let parent_parsed = parse_expr(parent_text)
@@ -2496,7 +2857,9 @@ fn parse_compiled(src: str) -> Compiled {
                 return bad
             }
             let parent_expr = match parent_parsed { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }
-            let after_extends = rest[tag_end + 2..rest.len()]
+            let after_extends = if tag_end + 2 <= rest.len() {
+                rest[tag_end + 2..rest.len()].clone()
+            } else { "".clone() }
             let blocks = Map.new<str, Vec<Node>>()
             let extracted = extract_blocks(after_extends)
             let err = extracted.1.clone()
@@ -2824,6 +3187,10 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
                     ignore_missing = true
                     rest = rest[0..rest.len() - 15].trim()
                     changed = true
+                } else if rest.ends_with(" ignore absent") {
+                    ignore_missing = true
+                    rest = rest[0..rest.len() - 14].trim()
+                    changed = true
                 } else if rest.ends_with(" without context") {
                     with_context = false
                     rest = rest[0..rest.len() - 16].trim()
@@ -3120,6 +3487,9 @@ fn collect_if(src: str, from: u64, first_cond: str, open_trim_right: bool) -> Re
 // template already defined (env.protected) are left alone. Imported
 // macros remember their home template's macros as siblings.
 fn register_import(e: Engine, mut env: Env, spec: ImportSpec) -> Result<u64, str> {
+    if !valid_template_name(spec.tpl) {
+        return .Err("invalid template name: ${spec.tpl}")
+    }
     let src_tpl = e.compiled.get_view(spec.tpl)
     if src_tpl is .None { return .Err("import template not found: ${spec.tpl}") }
     let tpl = src_tpl ?? empty_compiled()
@@ -3179,6 +3549,9 @@ fn render_compiled(e: Engine, c: Compiled, mut env: Env, mut out: std.bytes.Byte
         if parent_name.is_empty() {
             return .Err("extends needs a template name".clone())
         }
+        if !valid_template_name(parent_name) {
+            return .Err("invalid template name: ${parent_name}")
+        }
         let parent = e.compiled.get_view(parent_name)
         if parent is .None { return .Err("parent template not found: ${parent_name}") }
         // Protect everything this template defined from ancestors,
@@ -3214,9 +3587,9 @@ fn render_compiled(e: Engine, c: Compiled, mut env: Env, mut out: std.bytes.Byte
 
 // Items a for loop walks: list items, map keys (or key/value pairs
 // when two variables are named), or the characters of a string.
-fn loop_items(value: Value, var_count: u64) -> Vec<Value> {
+fn loop_items(move value: Value, var_count: u64) -> Vec<Value> {
     match value {
-        .List(xs) => xs.clone(),
+        .List(xs) => xs,
         .Map(m) => {
             let out = Vec.new<Value>()
             for key in sorted_keys(m) {
@@ -3239,6 +3612,10 @@ fn loop_items(value: Value, var_count: u64) -> Vec<Value> {
 
 fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
     for node in nodes {
+        env.steps = env.steps + 1
+        if env.steps > MAX_RENDER_STEPS {
+            return .Err("template render exceeds ${MAX_RENDER_STEPS} step budget")
+        }
         match node {
             .Text(s) => out.push_str(s),
             .Output(expr) => {
@@ -3289,6 +3666,7 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                 caller.caller_params = caller_params.clone()
                 caller.caller_locals = env.locals.clone()
                 caller.caller_loops = env.loops.clone()
+                caller.caller_loop_items = env.loop_items.clone()
                 caller.caller_supers = env.supers.clone()
                 caller.caller_context = env.context.clone()
                 let saved_caller: Option<MacroDefn> = match env.macros.get_view("caller") {
@@ -3308,7 +3686,8 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                     },
                 }
                 if v is .Err(msg) { return .Err(msg.clone()) }
-                write_value(mut out, match v { .Ok(x) => x, .Err(_) => Value.Null }, true)
+                let call_value = match v { .Ok(x) => x, .Err(_) => Value.Null }
+                write_value(mut out, call_value, is_safe(call_value))
             },
             .With(assignments, body) => {
                 let base = env.locals.len()
@@ -3360,14 +3739,18 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
             .For(vars, list_expr, body, else_body) => {
                 let items_r = eval_expr(e, mut env, list_expr)
                 if items_r is .Err(msg) { return .Err(msg.clone()) }
-                let items = loop_items(match items_r { .Ok(x) => x, .Err(_) => Value.Null }, vars.len())
+                let items = loop_items(move match items_r { .Ok(x) => x, .Err(_) => Value.Null }, vars.len())
                 if items.is_empty() {
                     let r = render_nodes(e, else_body, mut env, mut out)
                     if r is .Err(msg) { return .Err(msg.clone()) }
                 } else {
                     let base = env.locals.len()
+                    let item_count = items.len()
+                    env.loop_items.push(move items)
                     let i: u64 = 0
-                    for item in items {
+                    loop {
+                        if i >= item_count { break }
+                        let item = env.loop_items[env.loop_items.len() - 1][i].clone()
                         if vars.len() == 1 {
                             env.locals.push((vars[0].clone(), item.clone()))
                         } else {
@@ -3381,16 +3764,20 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                                 vi = vi + 1
                             }
                         }
-                        env.loops.push(LoopState { index: i, len: items.len(), items: items.clone() })
+                        env.loops.push(LoopState { index: i, len: item_count })
                         let r = render_nodes(e, body, mut env, mut out)
                         let _ = try env.loops.pop()
                         loop {
                             if env.locals.len() <= base { break }
                             let _ = try env.locals.pop()
                         }
-                        if r is .Err(msg) { return .Err(msg.clone()) }
+                        if r is .Err(msg) {
+                            let _ = try env.loop_items.pop()
+                            return .Err(msg.clone())
+                        }
                         i = i + 1
                     }
+                    let _ = try env.loop_items.pop()
                 }
             },
             .Include(exprs, ignore_missing, with_context) => {
@@ -3401,6 +3788,12 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                     if name_r is .Err(msg) { return .Err(msg.clone()) }
                     let name = display(match name_r { .Ok(x) => x, .Err(_) => Value.Null })
                     last_name = name.clone()
+                    // A traversal-shaped name is an error even with
+                    // the ignore-absent option: that option covers
+                    // absent templates, not invalid names.
+                    if !valid_template_name(name) {
+                        return .Err("invalid template name: ${name}")
+                    }
                     let inc = e.compiled.get_view(name)
                     if inc is .None { continue }
                     // An include is its own template: macros it
@@ -3412,6 +3805,7 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                     let saved_supers = env.supers.clone()
                     let saved_protected = env.protected.clone()
                     let saved_context = env.context.clone()
+                    let saved_locals = env.locals.clone()
                     env.chain = Vec.new<Map<str, Vec<Node>>>()
                     env.supers = Vec.new<BlockFrame>()
                     env.protected = Vec.new<str>()
@@ -3428,6 +3822,7 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                     env.protected = saved_protected
                     if !with_context {
                         env.context = saved_context
+                        env.locals = saved_locals
                     }
                     if r is .Err(msg) { return .Err(msg.clone()) }
                     rendered = true

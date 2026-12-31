@@ -1,0 +1,93 @@
+namespace bloodstack_template
+
+// Deterministic parser fuzz harness: a fixed seed corpus mutated by a
+// fixed-seed LCG for a bounded number of iterations. Every input must
+// produce a Result (Ok or Err); a crash, panic, or hang fails the test.
+// No randomness source is consulted, so a failure replays exactly.
+
+fn fuzz_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+fn fuzz_mutate(seed: str, state: u64) -> str {
+    let alphabet = "{}%#|()[]<>=!+-*/\"'.,: abcdefnortu0123456789"
+    let out = seed.clone()
+    let rounds = 1 + state % 4
+    let s = state
+    let i: u64 = 0
+    loop {
+        if i >= rounds || out.is_empty() { break }
+        s = fuzz_next(s)
+        let pos = s % out.len()
+        s = fuzz_next(s)
+        let ch = alphabet[s % alphabet.len()..s % alphabet.len() + 1]
+        out = "${out[0..pos]}${ch}${out[pos + 1..out.len()]}"
+        i = i + 1
+    }
+    out
+}
+
+test "fuzz template parser deterministic corpus" {
+    let seeds = [
+        "Hi {{ name }}!",
+        "{% for u in users %}{{ loop.index }}:{{ u.name|upper }} {% endfor %}",
+        "{% if admin and n > 3 %}yes{% elif n %}maybe{% else %}no{% endif %}",
+        "{% macro hi(who='x') %}hi {{ who }}{% endmacro %}{{ hi(name) }}",
+        "{% extends 'base' %}{% block body %}{{ html|raw }}{% endblock %}",
+        "{{ xs|join(', ') }} {{ n + 2 * 3 }} {{ name is defined }}",
+        "{# comment #}{% set x = [1, 2, 3] %}{{ x|length }}",
+        "{% include 'part' %}{% filter upper %}ab{% endfilter %}",
+    ]
+    let c = ctx()
+    c.insert("name", text("Ana"))
+    c.insert("html", text("<b>x</b>"))
+    c.insert("n", int(7))
+    c.insert("admin", boolean(true))
+    // Regression: an unclosed extends tag used to trap the parser.
+    assert render("{% extends 'base'", c) is .Ok(_) || render("{% extends 'base'", c) is .Err(_)
+    let state: u64 = 20261231
+    let iter: u64 = 0
+    loop {
+        if iter >= 2000 { break }
+        state = fuzz_next(state)
+        let seed = seeds[state % seeds.len()]
+        let mutated = fuzz_mutate(seed, state)
+        // Ok or Err are both acceptable; returning at all is the check.
+        let r = render(mutated, c)
+        assert r is .Ok(_) || r is .Err(_)
+        // Truncations of the same seed at a deterministic cut point.
+        state = fuzz_next(state)
+        if !seed.is_empty() {
+            let cut = state % seed.len()
+            let t = render(seed[0..cut], c)
+            assert t is .Ok(_) || t is .Err(_)
+        }
+        iter = iter + 1
+    }
+}
+
+test "budget template source size cap" {
+    let big = "x"
+    loop {
+        if big.len() > MAX_TEMPLATE_SOURCE_BYTES { break }
+        big = "${big}${big}"
+    }
+    assert render(big, ctx()) is .Err(m) && m.contains("budget")
+    // At the cap the source still renders.
+    let at_cap = big[0..MAX_TEMPLATE_SOURCE_BYTES]
+    assert render(at_cap, ctx()) is .Ok(_)
+}
+
+test "budget template output size cap" {
+    let big = "y"
+    loop {
+        if big.len() > MAX_TEMPLATE_OUTPUT_BYTES { break }
+        big = "${big}${big}"
+    }
+    let c = ctx()
+    c.insert("big", text(big))
+    assert render("{{ big }}", c) is .Err(m) && m.contains("budget")
+    let c2 = ctx()
+    c2.insert("big", text(big[0..1024].clone()))
+    assert render("{{ big }}", c2) is .Ok(_)
+}
