@@ -287,10 +287,14 @@ on one shared, heavily loaded 4-core VM (load average ~18), Blood
 0.0.28, this package at 0.2.0, Jinja2 3.1.6 with autoescape on and a
 compiled template reused. Treat the absolute numbers as noisy and the
 paired ratio as the signal. Every engine produced byte-identical
-output (6,400,000 bytes per run). This is a single-machine result on
-this one template and data set; it has not been reproduced on a
-second machine, and no claim is made for other templates, context
-sizes, or feature mixes. (The umbrella benchmark in the Bloodstack
+output (6,400,000 bytes per run). This is a single-machine result
+for package 0.2.0 on this one template and data set; it has not
+been reproduced on a second machine, it does not describe the
+current 0.3.0 package (whose cached rendering regressed on the
+umbrella benchmark workload — see the Bloodstack BENCHMARKS.md
+canonical rerun, where the cached win claim is withdrawn), and no
+claim is made for other templates, context sizes, or feature
+mixes. (The umbrella benchmark in the Bloodstack
 repository measures a different workload — 466-byte base+page source,
 50 users, 2,922-byte output, two machines — and reports its own
 scoped ratios there; do not mix the two.)
