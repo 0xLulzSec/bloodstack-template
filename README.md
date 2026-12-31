@@ -1,5 +1,12 @@
 # bloodstack-template
 
+<p>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.28-crimson?style=flat-square&labelColor=0d1117" alt="Blood 0.0.28"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7ee787?style=flat-square&labelColor=0d1117" alt="MIT license"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-79c0ff?style=flat-square&labelColor=0d1117" alt="Changelog"></a>
+  <a href="https://github.com/0xLulzSec/bloodstack"><img src="https://img.shields.io/badge/part%20of-Bloodstack-f0883e?style=flat-square&labelColor=0d1117" alt="Part of Bloodstack"></a>
+</p>
+
 A Jinja-style template engine in **pure Blood Lang**: autoescaping HTML by
 default, layout inheritance, includes, macros, loops, conditionals and
 filters. No FFI, no dependencies — one Blood package, one binary.
@@ -13,7 +20,7 @@ built per iteration, and locals are pushed and popped in place.
 ## Install
 
 ```bash
-blood pkg add github:0xLulzSec/bloodstack-template@v0.1.0 --name bloodstack_template
+blood pkg add github:0xLulzSec/bloodstack-template@v0.2.0 --name bloodstack_template
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
@@ -239,6 +246,12 @@ blood run     # example app
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the
 language.
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Versions follow semantic versioning;
+each release states the Blood toolchain it was tested against.
+
 ## License
 
-MIT.
+MIT. Part of [Bloodstack](https://github.com/0xLulzSec/bloodstack) — one
+language, one binary, every layer.

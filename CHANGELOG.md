@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### Added
 
 - Macros with positional and keyword arguments, defaults, macro-to-macro
@@ -20,6 +22,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 ### Changed
 
 - `capitalize` now lowercases the rest of the string, matching Jinja.
+
+Tested with Blood toolchain 0.0.28 (46 tests).
 
 ## [0.1.0] - 2026-12-31
 
