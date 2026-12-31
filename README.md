@@ -6,6 +6,8 @@ Blood Lang.
 
 Autoescaping HTML by default, layout inheritance, includes, loops, conditionals
 and filters. No FFI, no dependencies: one Blood package, one binary.
+Templates compile once on `Engine.add` into a node tree with pre-parsed
+expressions; rendering walks the tree without re-scanning source.
 
 ## Install
 
