@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_template; not part of the library.
+Package {
+    name: "bloodstack_template_example"
+    version: "0.3.0"
+    entry: "bloodstack_template.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_template", source: .Path { path: ".." }, caps: [] }
+    ]
+}
