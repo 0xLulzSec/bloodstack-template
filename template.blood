@@ -1,0 +1,534 @@
+namespace bloodstack_template
+
+// bloodstack-template: a Jinja-style template engine in pure Blood.
+// Autoescaping HTML by default; see README for the full syntax.
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    List(Vec<Value>)
+    Map(Map<str, Value>)
+}
+
+pub fn text(s: str) -> Value { .Text(s.clone()) }
+pub fn int(n: i64) -> Value { .Int(n) }
+pub fn boolean(b: bool) -> Value { .Bool(b) }
+pub fn list(items: Vec<Value>) -> Value { .List(items.clone()) }
+
+pub fn ctx() -> Map<str, Value> { Map.new<str, Value>() }
+
+pub struct Engine {
+    templates: Map<str, str>
+}
+
+pub fn Engine.new() -> Engine {
+    Engine { templates: Map.new<str, str>() }
+}
+
+pub fn Engine.add(mut e: Engine, name: str, source: str) {
+    e.templates.insert(name.clone(), source.clone())
+}
+
+pub fn Engine.render(e: Engine, name: str, context: Map<str, Value>) -> Result<str, str> {
+    let src = e.templates.lookup(name)
+    if src is .None { return .Err("template not found: ${name}") }
+    render_source(e, src ?? "", mut clone_ctx(context), Map.new<str, str>(), 0)
+}
+
+pub fn Engine.render_str(e: Engine, source: str, context: Map<str, Value>) -> Result<str, str> {
+    render_source(e, source, mut clone_ctx(context), Map.new<str, str>(), 0)
+}
+
+pub fn render(source: str, context: Map<str, Value>) -> Result<str, str> {
+    let e = Engine.new()
+    e.render_str(source, context)
+}
+
+fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
+    let r = try s.find_from(pat, from)
+    r.ok()
+}
+
+// ---------- value helpers ----------
+
+fn truthy(v: Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .Float(f) => f != 0.0,
+        .Text(s) => !s.is_empty(),
+        .List(xs) => !xs.is_empty(),
+        .Map(m) => !m.is_empty(),
+    }
+}
+
+fn display(v: Value) -> str {
+    match v {
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "${n}",
+        .Float(f) => "${f}",
+        .Text(s) => s.clone(),
+        .List(xs) => {
+            let parts = Vec.new<str>()
+            for x in xs { parts.push(display(x)) }
+            std.text.join(parts, ", ")
+        },
+        .Map(_) => "[object]",
+    }
+}
+
+fn escape_html(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let rep = if b == 38 { "&amp;" } else if b == 60 { "&lt;" } else if b == 62 { "&gt;" } else if b == 34 { "&quot;" } else if b == 39 { "&#39;" } else { "" }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+fn ascii_case(s: str, upper: bool) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if upper && b >= 97 && b <= 122 { buf.push_byte(b - 32) }
+        else if !upper && b >= 65 && b <= 90 { buf.push_byte(b + 32) }
+        else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+// ---------- expression evaluation ----------
+
+fn lookup_path(context: Map<str, Value>, path: str) -> Value {
+    let parts = path.split(".")
+    if parts.is_empty() { return .Null }
+    let cur = context.lookup(parts[0].trim()) ?? .Null
+    let i: u64 = 1
+    loop {
+        if i >= parts.len() { break }
+        let key = parts[i].trim()
+        cur = match cur {
+            .Map(m) => m.lookup(key) ?? .Null,
+            .List(xs) => {
+                let idx = std.num.parse_u64(key) ?? 999999
+                if idx < xs.len() { xs[idx].clone() } else { .Null }
+            },
+            _ => .Null,
+        }
+        i = i + 1
+    }
+    cur
+}
+
+fn literal_or_path(context: Map<str, Value>, tok: str) -> Value {
+    let t = tok.trim()
+    if t == "true" { return .Bool(true) }
+    if t == "false" { return .Bool(false) }
+    if t == "null" || t == "none" { return .Null }
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return .Text(t[1..t.len() - 1].clone())
+    }
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        return .Text(t[1..t.len() - 1].clone())
+    }
+    let n = std.num.parse_i64(t) ?? 0
+    if "${n}" == t { return .Int(n) }
+    lookup_path(context, t)
+}
+
+fn compare(op: str, a: Value, b: Value) -> bool {
+    if op == "==" { return display(a) == display(b) }
+    if op == "!=" { return display(a) != display(b) }
+    let x = match a { .Int(n) => n.to_f64(), .Float(f) => f, _ => 0.0 }
+    let y = match b { .Int(n) => n.to_f64(), .Float(f) => f, _ => 0.0 }
+    if op == ">" { return x > y }
+    if op == "<" { return x < y }
+    if op == ">=" { return x >= y }
+    if op == "<=" { return x <= y }
+    false
+}
+
+fn eval_expr(context: Map<str, Value>, expr: str) -> Value {
+    let e = expr.trim()
+    // or / and (simple, left to right)
+    if e.contains(" or ") {
+        for part in e.split(" or ") {
+            if truthy(eval_expr(context, part)) { return .Bool(true) }
+        }
+        return .Bool(false)
+    }
+    if e.contains(" and ") {
+        for part in e.split(" and ") {
+            if !truthy(eval_expr(context, part)) { return .Bool(false) }
+        }
+        return .Bool(true)
+    }
+    if e.starts_with("not ") {
+        return .Bool(!truthy(eval_expr(context, e[4..e.len()])))
+    }
+    for op in ["==", "!=", ">=", "<=", ">", "<"] {
+        if e.contains(op) {
+            let sides = e.split(op)
+            if sides.len() == 2 {
+                return .Bool(compare(op, literal_or_path(context, sides[0]), literal_or_path(context, sides[1])))
+            }
+        }
+    }
+    literal_or_path(context, e)
+}
+
+fn apply_filter(v: Value, filter: str) -> (Value, bool) {
+    // returns (value, raw)
+    let f = filter.trim()
+    if f == "raw" || f == "safe" { return (v.clone(), true) }
+    if f == "escape" || f == "e" { return (.Text(escape_html(display(v))), true) }
+    if f == "upper" { return (.Text(ascii_case(display(v), true)), false) }
+    if f == "lower" { return (.Text(ascii_case(display(v), false)), false) }
+    if f == "capitalize" {
+        let s = display(v)
+        if s.is_empty() { return (v.clone(), false) }
+        return (.Text("${ascii_case(s[0..1].clone(), true)}${s[1..s.len()].clone()}"), false)
+    }
+    if f == "length" || f == "len" || f == "count" {
+        let n = match v {
+            .Text(s) => s.len(),
+            .List(xs) => xs.len(),
+            .Map(m) => m.len(),
+            _ => 0,
+        }
+        return (.Int(n.to_i64()), false)
+    }
+    if f.starts_with("default(") && f.ends_with(")") {
+        if truthy(v) { return (v.clone(), false) }
+        let arg = f[8..f.len() - 1].trim()
+        if arg.len() >= 2 && (arg.starts_with("\"") || arg.starts_with("'")) {
+            return (.Text(arg[1..arg.len() - 1].clone()), false)
+        }
+        return (.Text(arg.clone()), false)
+    }
+    if f.starts_with("join(") && f.ends_with(")") {
+        let arg = f[5..f.len() - 1].trim()
+        let sep = if arg.len() >= 2 && (arg.starts_with("\"") || arg.starts_with("'")) {
+            arg[1..arg.len() - 1].clone()
+        } else { ", ".clone() }
+        let parts = Vec.new<str>()
+        if v is .List(xs) { for x in xs { parts.push(display(x)) } }
+        return (.Text(std.text.join(parts, sep)), false)
+    }
+    if f.starts_with("date(") && f.ends_with(")") {
+        // value is unix seconds; format %Y-%m-%d %H:%M:%S subset in UTC
+        let secs = match v { .Int(n) => n, _ => 0 }
+        return (.Text(format_date(secs, f[5..f.len() - 1])), false)
+    }
+    (v.clone(), false)
+}
+
+fn pad2(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+fn format_date(secs: i64, fmt: str) -> str {
+    let days = secs / 86400
+    let rem = secs - days * 86400
+    let hh = rem / 3600
+    let mm = (rem - hh * 3600) / 60
+    let ss = rem - hh * 3600 - mm * 60
+    // civil from days (Howard Hinnant algorithm)
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if mo <= 2 { y + 1 } else { y }
+    let f = fmt.trim()
+    let pat = if f.len() >= 2 && (f.starts_with("\"") || f.starts_with("'")) {
+        f[1..f.len() - 1].clone()
+    } else { "%Y-%m-%d".clone() }
+    let out = pat.replace("%Y", "${yr}")
+    out = out.replace("%m", pad2(mo))
+    out = out.replace("%d", pad2(d))
+    out = out.replace("%H", pad2(hh))
+    out = out.replace("%M", pad2(mm))
+    out = out.replace("%S", pad2(ss))
+    out
+}
+
+fn eval_output(context: Map<str, Value>, expr: str) -> str {
+    let parts = expr.split("|")
+    let v = eval_expr(context, parts[0])
+    let raw = false
+    let i: u64 = 1
+    loop {
+        if i >= parts.len() { break }
+        let r = apply_filter(v, parts[i])
+        v = r.0
+        if r.1 { raw = true }
+        i = i + 1
+    }
+    if raw { display(v) } else { escape_html(display(v)) }
+}
+
+// ---------- block extraction for extends ----------
+
+fn extract_blocks(src: str) -> Map<str, str> {
+    let blocks = Map.new<str, str>()
+    let rest = src.clone()
+    loop {
+        let open = find_opt(rest, "{% block ", 0)
+        if open is .None { break }
+        let start = open ?? 0
+        let tag_end = find_opt(rest, "%}", start) ?? rest.len()
+        let name = rest[start + 9..tag_end].trim().replace("-", "").trim()
+        let body_start = tag_end + 2
+        let close = find_opt(rest, "{% endblock", body_start) ?? rest.len()
+        blocks.insert(name.clone(), rest[body_start..close].clone())
+        let after = find_opt(rest, "%}", close) ?? rest.len()
+        if after + 2 >= rest.len() { break }
+        rest = rest[after + 2..rest.len()].clone()
+    }
+    blocks
+}
+
+// ---------- main renderer ----------
+
+fn find_tag(src: str, from: u64) -> (u64, str) {
+    // returns (index, kind) kind: "{{", "{%", "{#", "" if none
+    let best = src.len()
+    let kind = "".clone()
+    for k in ["{{", "{%", "{#"] {
+        let r = find_opt(src, k, from)
+        if r is .Some(idx) && idx < best { best = idx; kind = k.clone() }
+    }
+    (best, kind)
+}
+
+fn render_source(e: Engine, src: str, mut context: Map<str, Value>, overrides: Map<str, str>, depth: u64) -> Result<str, str> {
+    if depth > 32 { return .Err("template recursion too deep") }
+    let trimmed = src.trim()
+    if trimmed.starts_with("{% extends") {
+        let tag_end = find_opt(trimmed, "%}", 0) ?? 0
+        let inner = trimmed[2..tag_end].trim()
+        let name_tok = inner[7..inner.len()].trim()
+        let parent_name = if name_tok.len() >= 2 { name_tok[1..name_tok.len() - 1].clone() } else { "".clone() }
+        let parent = e.templates.lookup(parent_name)
+        if parent is .None { return .Err("parent template not found: ${parent_name}") }
+        let blocks = extract_blocks(trimmed)
+        // child overrides win over passed overrides
+        overrides.for_each({ k, v =>
+            if !blocks.contains(k) { blocks.insert(k.clone(), v.clone()) }
+        })
+        return render_source(e, parent ?? "", mut context, blocks, depth + 1)
+    }
+
+    let out = "".clone()
+    let pos: u64 = 0
+    let trim_next_left = false
+    loop {
+        if pos >= src.len() { break }
+        let found = find_tag(src, pos)
+        let idx = found.0
+        let kind = found.1
+        if kind.is_empty() {
+            let tail = src[pos..src.len()]
+            out.push(if trim_next_left { tail.trim_start() } else { tail })
+            break
+        }
+        let text_before = src[pos..idx]
+        out.push(if trim_next_left { text_before.trim_start() } else { text_before })
+        trim_next_left = false
+
+        let close_pat = if kind == "{{" { "}}" } else if kind == "{%" { "%}" } else { "#}" }
+        let close_idx = find_opt(src, close_pat, idx + 2)
+        if close_idx is .None { return .Err("unclosed tag at ${idx}") }
+        let close = close_idx ?? src.len()
+        let inner_raw = src[idx + 2..close]
+        let trim_left = inner_raw.starts_with("-")
+        let trim_right = inner_raw.ends_with("-")
+        if trim_left { out = out.trim_end() }
+        let inner = inner_raw.trim()
+        let inner = if inner.starts_with("-") { inner[1..inner.len()].trim() } else { inner }
+        let inner = if inner.ends_with("-") { inner[0..inner.len() - 1].trim() } else { inner }
+        let after = close + 2
+        if trim_right { trim_next_left = true }
+
+        if kind == "{#" {
+            pos = after
+            continue
+        }
+        if kind == "{{" {
+            out.push(eval_output(context, inner))
+            pos = after
+            continue
+        }
+        // {% ... %}
+        if inner.starts_with("if ") {
+            let branches = collect_if(src, after, inner[3..inner.len()].trim())
+            if branches is .Err(msg) { return .Err(msg.clone()) }
+            let b = match branches { .Ok(v) => v, .Err(_) => (Vec.new<(str, str)>(), after) }
+            let chosen = "".clone()
+            for br in b.0 {
+                if br.0 == "else" || truthy(eval_expr(context, br.0)) {
+                    chosen = br.1.clone()
+                    break
+                }
+            }
+            if !chosen.is_empty() {
+                let r = render_source(e, chosen, mut context, overrides, depth + 1)
+                if r is .Err(msg) { return .Err(msg.clone()) }
+                out.push(match r { .Ok(v) => v, .Err(_) => "".clone() })
+            }
+            pos = b.1
+            continue
+        }
+        if inner.starts_with("for ") {
+            let rest = inner[4..inner.len()].trim()
+            let in_idx = find_opt(rest, " in ", 0)
+            if in_idx is .None { return .Err("bad for tag: ${inner}") }
+            let var_name = rest[0..in_idx ?? 0].trim()
+            let list_expr = rest[(in_idx ?? 0) + 4..rest.len()].trim()
+            let body = collect_block(src, after, "for", "endfor")
+            if body is .Err(msg) { return .Err(msg.clone()) }
+            let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after) }
+            let items = eval_expr(context, list_expr)
+            if items is .List(xs) {
+                let i: u64 = 0
+                for item in xs {
+                    let child = clone_ctx(context)
+                    child.insert(var_name.clone(), item.clone())
+                    let loop_map = Map.new<str, Value>()
+                    loop_map.insert("index", .Int((i + 1).to_i64()))
+                    loop_map.insert("index0", .Int(i.to_i64()))
+                    loop_map.insert("first", .Bool(i == 0))
+                    loop_map.insert("last", .Bool(i + 1 == xs.len()))
+                    loop_map.insert("length", .Int(xs.len().to_i64()))
+                    child.insert("loop", .Map(loop_map))
+                    let r = render_source(e, bb.0, mut child, overrides, depth + 1)
+                    if r is .Err(msg) { return .Err(msg.clone()) }
+                    out.push(match r { .Ok(v) => v, .Err(_) => "".clone() })
+                    i = i + 1
+                }
+            }
+            pos = bb.1
+            continue
+        }
+        if inner.starts_with("include ") {
+            let name_tok = inner[8..inner.len()].trim()
+            let inc_name = if name_tok.len() >= 2 { name_tok[1..name_tok.len() - 1].clone() } else { "".clone() }
+            let inc = e.templates.lookup(inc_name)
+            if inc is .None { return .Err("include not found: ${inc_name}") }
+            let r = render_source(e, inc ?? "", mut context, overrides, depth + 1)
+            if r is .Err(msg) { return .Err(msg.clone()) }
+            out.push(match r { .Ok(v) => v, .Err(_) => "".clone() })
+            pos = after
+            continue
+        }
+        if inner.starts_with("block ") {
+            let block_name = inner[6..inner.len()].trim()
+            let body = collect_block(src, after, "block", "endblock")
+            if body is .Err(msg) { return .Err(msg.clone()) }
+            let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after) }
+            let content = overrides.lookup(block_name) ?? bb.0
+            let r = render_source(e, content, mut context, overrides, depth + 1)
+            if r is .Err(msg) { return .Err(msg.clone()) }
+            out.push(match r { .Ok(v) => v, .Err(_) => "".clone() })
+            pos = bb.1
+            continue
+        }
+        if inner.starts_with("set ") {
+            let rest = inner[4..inner.len()].trim()
+            let eq = find_opt(rest, "=", 0)
+            if eq is .Some(eq_idx) {
+                let name = rest[0..eq_idx].trim()
+                context.insert(name.clone(), eval_expr(context, rest[eq_idx + 1..rest.len()]))
+            }
+            pos = after
+            continue
+        }
+        return .Err("unknown tag: ${inner}")
+    }
+    .Ok(out)
+}
+
+fn clone_ctx(context: Map<str, Value>) -> Map<str, Value> {
+    let m = Map.new<str, Value>()
+    context.for_each({ k, v => m.insert(k.clone(), v.clone()) })
+    m
+}
+
+// collect body until matching {% endX %}, honoring nesting of same tag
+fn collect_block(src: str, from: u64, open_word: str, end_word: str) -> Result<(str, u64), str> {
+    let depth: u64 = 1
+    let pos = from
+    loop {
+        let tag = find_opt(src, "{%", pos)
+        if tag is .None { return .Err("missing ${end_word}") }
+        let t = tag ?? src.len()
+        let close = find_opt(src, "%}", t) ?? src.len()
+        let inner = src[t + 2..close].trim()
+        let inner = if inner.starts_with("-") { inner[1..inner.len()].trim() } else { inner }
+        if inner.starts_with(open_word) && (inner.len() == open_word.len() || inner[open_word.len()..open_word.len() + 1] == " ") {
+            depth = depth + 1
+        } else if inner.starts_with(end_word) {
+            depth = depth - 1
+            if depth == 0 {
+                return .Ok((src[from..t].clone(), close + 2))
+            }
+        }
+        pos = close + 2
+    }
+}
+
+// collect if/elif/else branches: Vec<(condition or "else", body)>, end pos
+fn collect_if(src: str, from: u64, first_cond: str) -> Result<(Vec<(str, str)>, u64), str> {
+    let branches = Vec.new<(str, str)>()
+    let cond = first_cond.clone()
+    let body_start = from
+    let depth: u64 = 1
+    let pos = from
+    loop {
+        let tag = find_opt(src, "{%", pos)
+        if tag is .None { return .Err("missing endif") }
+        let t = tag ?? src.len()
+        let close = find_opt(src, "%}", t) ?? src.len()
+        let inner = src[t + 2..close].trim()
+        let inner = if inner.starts_with("-") { inner[1..inner.len()].trim() } else { inner }
+        if inner.starts_with("if ") {
+            depth = depth + 1
+        } else if inner == "endif" {
+            depth = depth - 1
+            if depth == 0 {
+                branches.push((cond.clone(), src[body_start..t].clone()))
+                return .Ok((branches, close + 2))
+            }
+        } else if depth == 1 && inner.starts_with("elif ") {
+            branches.push((cond.clone(), src[body_start..t].clone()))
+            cond = inner[5..inner.len()].trim()
+            body_start = close + 2
+        } else if depth == 1 && inner == "else" {
+            branches.push((cond.clone(), src[body_start..t].clone()))
+            cond = "else".clone()
+            body_start = close + 2
+        }
+        pos = close + 2
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "bloodstack_template"
+    version: "0.1.0"
+    entry: "bloodstack_template.main"
+    caps: [.Stdio]
+}

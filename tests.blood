@@ -1,0 +1,110 @@
+namespace bloodstack_template
+
+fn ok(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(m) => "ERR:${m}" }
+}
+
+fn c1() -> Map<str, Value> {
+    let c = ctx()
+    c.insert("name", text("Ana"))
+    c.insert("html", text("<b>x</b>"))
+    c.insert("n", int(7))
+    c.insert("admin", boolean(true))
+    c
+}
+
+test "variable" {
+    assert ok(render("Hi {{ name }}!", c1())) == "Hi Ana!"
+}
+
+test "autoescape" {
+    assert ok(render("{{ html }}", c1())) == "&lt;b&gt;x&lt;/b&gt;"
+}
+
+test "raw filter" {
+    assert ok(render("{{ html | raw }}", c1())) == "<b>x</b>"
+}
+
+test "upper lower capitalize" {
+    assert ok(render("{{ name | upper }} {{ name | lower }}", c1())) == "ANA ana"
+}
+
+test "length and default" {
+    assert ok(render("{{ name | length }} {{ missing | default(\"none\") }}", c1())) == "3 none"
+}
+
+test "join" {
+    let c = c1()
+    let xs = Vec.new<Value>()
+    xs.push(text("a"))
+    xs.push(text("b"))
+    c.insert("xs", list(xs))
+    assert ok(render("{{ xs | join(\"-\") }}", c)) == "a-b"
+}
+
+test "if elif else" {
+    assert ok(render("{% if n > 10 %}big{% elif n > 5 %}mid{% else %}small{% endif %}", c1())) == "mid"
+}
+
+test "if and or not" {
+    assert ok(render("{% if admin and n == 7 %}yes{% endif %}{% if not admin %}no{% endif %}", c1())) == "yes"
+}
+
+test "for loop index first last" {
+    let c = c1()
+    let xs = Vec.new<Value>()
+    xs.push(text("a"))
+    xs.push(text("b"))
+    c.insert("xs", list(xs))
+    assert ok(render("{% for x in xs %}{{ loop.index }}:{{ x }}{% if loop.last %}!{% else %},{% endif %}{% endfor %}", c)) == "1:a,2:b!"
+}
+
+test "nested path" {
+    let c = c1()
+    let u = Map.new<str, Value>()
+    u.insert("name", text("Budi"))
+    c.insert("user", .Map(u))
+    assert ok(render("{{ user.name }}", c)) == "Budi"
+}
+
+test "comment" {
+    assert ok(render("a{# hidden {{ name }} #}b", c1())) == "ab"
+}
+
+test "include" {
+    let e = Engine.new()
+    e.add("part", "[{{ name }}]")
+    assert ok(e.render_str("x{% include \"part\" %}y", c1())) == "x[Ana]y"
+}
+
+test "extends and block" {
+    let e = Engine.new()
+    e.add("base", "<title>{% block t %}D{% endblock %}</title>{% block body %}{% endblock %}")
+    e.add("page", "{% extends \"base\" %}{% block t %}{{ name }}{% endblock %}{% block body %}Hi{% endblock %}")
+    assert ok(e.render("page", c1())) == "<title>Ana</title>Hi"
+}
+
+test "set" {
+    assert ok(render("{% set x = n %}{{ x }}", c1())) == "7"
+}
+
+test "whitespace control" {
+    assert ok(render("a  {{- name -}}  b", c1())) == "aAnab"
+}
+
+test "date filter" {
+    let c = c1()
+    c.insert("ts", int(0))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d %H:%M:%S\") }}", c)) == "1970-01-01 00:00:00"
+}
+
+test "missing template error" {
+    let e = Engine.new()
+    let r = e.render("nope", c1())
+    assert r is .Err(_)
+}
+
+test "unknown tag error" {
+    let r = render("{% frobnicate %}", c1())
+    assert r is .Err(_)
+}
