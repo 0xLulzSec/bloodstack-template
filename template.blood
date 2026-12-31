@@ -5,11 +5,17 @@ namespace bloodstack_template
 //
 // Rendering notes (cached path): templates compile once on Engine.add
 // into a node tree with pre-parsed expressions and pre-parsed filters.
-// Rendering walks the tree writing into one growable byte buffer;
-// variable lookup borrows values instead of cloning them, loop state
-// is a small stack (no per-iteration map, and the item list is stored
-// once per loop rather than cloned per iteration), and locals are
-// pushed and popped in place (no per-iteration clone of the scope).
+// Rendering walks the tree writing into one growable byte buffer and
+// borrows instead of cloning wherever a value is only read: the host
+// context is threaded through rendering as a borrow (never deep-cloned
+// per render, however large), the compiled template and its block
+// overrides are borrowed from the engine, a for loop over a context
+// list borrows the list and binds its variable by index (no clone of
+// the list or of each item), and path output, truthiness, defined
+// checks and the length filter read the value in place. Clones remain
+// only where a value must be owned: expression results, set/with/macro
+// bindings, multi-variable loop unpacking, a loop over a computed or
+// local list, and call-block scope capture.
 
 pub enum Value {
     Null
@@ -37,9 +43,12 @@ pub fn ctx() -> Map<str, Value> { Map.new<str, Value>() }
 // memory. Depth budgets (parse 200, render recursion 64) apply too.
 pub const MAX_TEMPLATE_SOURCE_BYTES: u64 = 1048576
 pub const MAX_TEMPLATE_OUTPUT_BYTES: u64 = 8388608
-// Total node renders per top-level render. Depth caps alone do not
-// stop exponential fan-out (a block or macro that renders itself
-// twice per level), so total work is budgeted too.
+// Total fan-out steps (loop iterations, macro/caller/super calls,
+// includes, and template renders) per top-level render. Depth caps
+// alone do not stop exponential fan-out (a block or macro that
+// renders itself twice per level), so total work is budgeted too.
+// Counting only at fan-out points keeps the cached-render hot path
+// free of per-node accounting.
 pub const MAX_RENDER_STEPS: u64 = 10000000
 
 // Template names are registry keys, never filesystem paths. A name
@@ -52,26 +61,200 @@ pub const MAX_RENDER_STEPS: u64 = 10000000
 pub fn valid_template_name(name: str) -> bool {
     if name.is_empty() || name.len() > 512 { return false }
     if name.starts_with("/") || name.ends_with("/") { return false }
+    // One scan, no allocation: reject control/backslash/colon bytes
+    // and empty, dot, or dot-dot segments between slashes.
+    let segment_len: u64 = 0
+    let segment_dots: u64 = 0
+    let segment_dot_space: u64 = 0
+    let segment_last: u8 = 0
     let i: u64 = 0
     loop {
-        if i >= name.len() { break }
-        let b = name.byte(i)
-        if b < 32 || b == 127 || b == 92 || b == 58 { return false }
+        if i > name.len() { break }
+        let b = if i == name.len() { 47 } else { name.byte(i) }
+        if b == 47 {
+            if segment_len == 0 { return false }
+            // Dot-only segments of any length, and dot/space-only
+            // segments (".. ", ". "), are traversal on filesystems
+            // that strip trailing dots/spaces if a host ever maps a
+            // name to a path; a segment ending in a dot or space is
+            // rejected for the same reason.
+            if segment_dots > 0 && segment_len == segment_dot_space { return false }
+            if segment_last == 46 || segment_last == 32 { return false }
+            segment_len = 0
+            segment_dots = 0
+            segment_dot_space = 0
+            segment_last = 0
+        } else {
+            if b < 32 || b == 127 || b == 92 || b == 58 { return false }
+            segment_len = segment_len + 1
+            segment_last = b
+            if b == 46 { segment_dots = segment_dots + 1 }
+            if b == 46 || b == 32 { segment_dot_space = segment_dot_space + 1 }
+        }
         i = i + 1
-    }
-    for segment in name.split("/") {
-        if segment.is_empty() || segment == "." || segment == ".." { return false }
     }
     true
 }
 
 // ---------- compiled representation ----------
 
+// Context lint policy: Auto enforces the HTML context lint exactly
+// when strict mode is on (the default pairing), On enforces it in
+// either mode, Off disables it (compat escape hatch; the runtime
+// context-aware escaping for unquoted attributes and URL attributes
+// still applies).
+pub enum LintMode {
+    Auto
+    On
+    Off
+}
+
+// All engine switches in one value, so a host configures the engine
+// declaratively instead of sequencing setter calls. The individual
+// setters remain for compatibility and update the same fields.
+pub struct EngineOptions {
+    strict: bool
+    allow_raw: bool
+    context_lint: LintMode
+    restrict_templates: bool
+    allowed_templates: Vec<str>
+}
+
+pub fn EngineOptions.default() -> EngineOptions {
+    EngineOptions { strict: false, allow_raw: true, context_lint: LintMode.Auto, restrict_templates: false, allowed_templates: Vec.new<str>() }
+}
+
+// Strict preset: undefined variables are errors and the HTML
+// context lint is enforced.
+pub fn EngineOptions.strict() -> EngineOptions {
+    EngineOptions { strict: true, allow_raw: true, context_lint: LintMode.On, restrict_templates: false, allowed_templates: Vec.new<str>() }
+}
+
+// Sandbox preset for untrusted templates: strict, no |raw, context
+// lint enforced, and include/extends/import denied until the host
+// names an allowlist with with_template_allowlist. The host's own
+// entry-template render is not restricted.
+pub fn EngineOptions.sandbox() -> EngineOptions {
+    EngineOptions { strict: true, allow_raw: false, context_lint: LintMode.On, restrict_templates: true, allowed_templates: Vec.new<str>() }
+}
+
+pub fn EngineOptions.with_strict(o: EngineOptions, on: bool) -> EngineOptions {
+    EngineOptions { strict: on, allow_raw: o.allow_raw, context_lint: o.context_lint.clone(), restrict_templates: o.restrict_templates, allowed_templates: o.allowed_templates.clone() }
+}
+
+pub fn EngineOptions.with_allow_raw(o: EngineOptions, on: bool) -> EngineOptions {
+    EngineOptions { strict: o.strict, allow_raw: on, context_lint: o.context_lint.clone(), restrict_templates: o.restrict_templates, allowed_templates: o.allowed_templates.clone() }
+}
+
+pub fn EngineOptions.with_context_lint(o: EngineOptions, mode: LintMode) -> EngineOptions {
+    EngineOptions { strict: o.strict, allow_raw: o.allow_raw, context_lint: mode.clone(), restrict_templates: o.restrict_templates, allowed_templates: o.allowed_templates.clone() }
+}
+
+pub fn EngineOptions.with_template_allowlist(o: EngineOptions, names: Vec<str>) -> EngineOptions {
+    EngineOptions { strict: o.strict, allow_raw: o.allow_raw, context_lint: o.context_lint.clone(), restrict_templates: true, allowed_templates: names.clone() }
+}
+
+pub fn EngineOptions.is_strict(o: EngineOptions) -> bool { o.strict }
+pub fn EngineOptions.raw_allowed(o: EngineOptions) -> bool { o.allow_raw }
+pub fn EngineOptions.lint_mode(o: EngineOptions) -> LintMode { o.context_lint.clone() }
+pub fn EngineOptions.templates_restricted(o: EngineOptions) -> bool { o.restrict_templates }
+
+// Structured render/compile error. The string APIs keep returning
+// the message; the *_typed APIs return this so hosts can branch on
+// kind/context instead of matching message text. line/column are 0
+// when the failing node has no known source span (nodes do not
+// carry spans yet); context names the HTML position for
+// UnsafeContext errors and is empty otherwise.
+pub enum TemplateErrorKind {
+    Parse
+    Undefined
+    UnsafeContext
+    LimitExceeded
+    NotFound
+    InvalidName
+    NotAllowed
+    Filter
+    Render
+}
+
+pub struct TemplateError {
+    kind: TemplateErrorKind
+    message: str
+    template: str
+    context: str
+    line: u64
+    column: u64
+}
+
+pub fn TemplateError.kind(e: TemplateError) -> TemplateErrorKind { e.kind }
+pub fn TemplateError.message(e: TemplateError) -> str { e.message.clone() }
+pub fn TemplateError.template_name(e: TemplateError) -> str { e.template.clone() }
+pub fn TemplateError.context(e: TemplateError) -> str { e.context.clone() }
+pub fn TemplateError.line(e: TemplateError) -> u64 { e.line }
+pub fn TemplateError.column(e: TemplateError) -> u64 { e.column }
+pub fn TemplateError.is_unsafe_context(e: TemplateError) -> bool {
+    e.kind is TemplateErrorKind.UnsafeContext
+}
+
+pub fn TemplateError.kind_name(e: TemplateError) -> str {
+    match e.kind {
+        TemplateErrorKind.Parse => "Parse".clone(),
+        TemplateErrorKind.Undefined => "Undefined".clone(),
+        TemplateErrorKind.UnsafeContext => "UnsafeContext".clone(),
+        TemplateErrorKind.LimitExceeded => "LimitExceeded".clone(),
+        TemplateErrorKind.NotFound => "NotFound".clone(),
+        TemplateErrorKind.InvalidName => "InvalidName".clone(),
+        TemplateErrorKind.NotAllowed => "NotAllowed".clone(),
+        TemplateErrorKind.Filter => "Filter".clone(),
+        TemplateErrorKind.Render => "Render".clone(),
+    }
+}
+
+// Classify an internal error message into a TemplateError. Lint
+// errors carry their HTML context as UnsafeContext[<context>]: ...
+fn classify_error(message: str, template: str) -> TemplateError {
+    let kind = TemplateErrorKind.Render
+    let context = "".clone()
+    if message.starts_with("UnsafeContext[") {
+        kind = TemplateErrorKind.UnsafeContext
+        let close = find_opt(message, "]", 14)
+        if close is .Some(idx) { context = message[14..idx].clone() }
+    } else if message.contains("is not defined") || message.contains("undefined") {
+        kind = TemplateErrorKind.Undefined
+    } else if message.starts_with("invalid template name") {
+        kind = TemplateErrorKind.InvalidName
+    } else if message.contains("not allowed") || message.contains("raw filter is disabled") {
+        kind = TemplateErrorKind.NotAllowed
+    } else if message.contains("not found") {
+        kind = TemplateErrorKind.NotFound
+    } else if message.contains("exceeds") || message.contains("too deep") || message.contains("budget") {
+        kind = TemplateErrorKind.LimitExceeded
+    } else if message.contains("unknown filter") || message.contains("filter") {
+        kind = TemplateErrorKind.Filter
+    } else if message.starts_with("unclosed") || message.starts_with("bad ") ||
+        message.starts_with("unknown tag") || message.starts_with("duplicate") ||
+        message.starts_with("unexpected") || message.contains("parse") {
+        kind = TemplateErrorKind.Parse
+    }
+    TemplateError { kind: kind, message: message.clone(), template: template.clone(), context: context, line: 0, column: 0 }
+}
+
 pub struct Engine {
-    templates: Map<str, str>
     compiled: Map<str, Compiled>
     strict: bool
+    allow_raw: bool
+    context_lint: LintMode
+    // When restrict_templates is on, include/extends/import may only
+    // resolve names in allowed_templates (the sandbox profile for
+    // untrusted templates). The host's own Engine.render call is not
+    // restricted: choosing the entry template is the host's decision.
+    restrict_templates: bool
+    allowed_templates: Vec<str>
 }
+
+// Upper bound on registered templates, so a host that registers
+// templates from untrusted names cannot grow the cache without limit.
+pub const MAX_REGISTERED_TEMPLATES: u64 = 10000
 
 // The default engine is lenient: an undefined variable or attribute
 // renders as empty text, is falsy, and iterates as empty. Strict
@@ -82,34 +265,158 @@ pub struct Engine {
 // input of the `default` filter, which keep working. An unknown
 // filter is an error in both modes.
 pub fn Engine.new() -> Engine {
-    Engine { templates: Map.new<str, str>(), compiled: Map.new<str, Compiled>(), strict: false }
+    Engine { compiled: Map.new<str, Compiled>(), strict: false, allow_raw: true, context_lint: LintMode.Auto, restrict_templates: false, allowed_templates: Vec.new<str>() }
 }
 
 pub fn Engine.new_strict() -> Engine {
-    Engine { templates: Map.new<str, str>(), compiled: Map.new<str, Compiled>(), strict: true }
+    Engine { compiled: Map.new<str, Compiled>(), strict: true, allow_raw: true, context_lint: LintMode.Auto, restrict_templates: false, allowed_templates: Vec.new<str>() }
 }
 
 pub fn Engine.set_strict(mut e: Engine, on: bool) {
     e.strict = on
 }
 
-pub fn Engine.add(mut e: Engine, name: str, source: str) {
-    e.templates.insert(name.clone(), source.clone())
-    if valid_template_name(name) {
-        e.compiled.insert(name.clone(), parse_compiled(source))
-    } else {
-        let bad = empty_compiled()
-        bad.error = "invalid template name: ${name}"
-        bad.source_len = source.len()
-        e.compiled.insert(name.clone(), bad)
+pub fn Engine.new_with(options: EngineOptions) -> Engine {
+    Engine {
+        compiled: Map.new<str, Compiled>(),
+        strict: options.strict,
+        allow_raw: options.allow_raw,
+        context_lint: options.context_lint.clone(),
+        restrict_templates: options.restrict_templates,
+        allowed_templates: options.allowed_templates.clone(),
     }
+}
+
+pub fn Engine.set_options(mut e: Engine, options: EngineOptions) {
+    e.strict = options.strict
+    e.allow_raw = options.allow_raw
+    e.context_lint = options.context_lint.clone()
+    e.restrict_templates = options.restrict_templates
+    e.allowed_templates = options.allowed_templates.clone()
+}
+
+pub fn Engine.options(e: Engine) -> EngineOptions {
+    EngineOptions {
+        strict: e.strict,
+        allow_raw: e.allow_raw,
+        context_lint: e.context_lint.clone(),
+        restrict_templates: e.restrict_templates,
+        allowed_templates: e.allowed_templates.clone(),
+    }
+}
+
+pub fn Engine.set_context_lint(mut e: Engine, mode: LintMode) {
+    e.context_lint = mode.clone()
+}
+
+fn lint_enabled(e: Engine) -> bool {
+    match e.context_lint {
+        LintMode.On => true,
+        LintMode.Off => false,
+        LintMode.Auto => e.strict,
+    }
+}
+
+// Sandbox profile for untrusted templates: set_allow_raw(false)
+// makes the |raw / |safe filter a render error (host-supplied
+// safe() values stay trusted), and set_template_allowlist limits
+// which registered templates include/extends/import may resolve.
+pub fn Engine.set_allow_raw(mut e: Engine, on: bool) {
+    e.allow_raw = on
+}
+
+pub fn Engine.set_template_allowlist(mut e: Engine, names: Vec<str>) {
+    e.restrict_templates = true
+    e.allowed_templates = names.clone()
+}
+
+pub fn Engine.clear_template_allowlist(mut e: Engine) {
+    e.restrict_templates = false
+    e.allowed_templates = Vec.new<str>()
+}
+
+fn template_allowed(e: Engine, name: str) -> bool {
+    if !e.restrict_templates { return true }
+    e.allowed_templates.contains(name)
+}
+
+// Register a template, validating first: a source that fails to
+// parse never replaces a working template of the same name.
+pub fn Engine.add_checked(mut e: Engine, name: str, source: str) -> Result<u64, str> {
+    if !valid_template_name(name) {
+        return .Err("invalid template name: ${name}")
+    }
+    let existing = e.compiled.get_view(name)
+    if existing is .None && e.compiled.len() >= MAX_REGISTERED_TEMPLATES {
+        return .Err("template cache exceeds ${MAX_REGISTERED_TEMPLATES} entry budget")
+    }
+    let compiled = parse_compiled(source)
+    if !compiled.error.is_empty() {
+        let keep_old = match existing {
+            .Some(old) => old.error.is_empty(),
+            .None => false,
+        }
+        let message = compiled.error.clone()
+        if keep_old { return .Err(message) }
+        e.compiled.insert(name.clone(), compiled)
+        return .Err(message)
+    }
+    let lint_error = compiled.lint_error.clone()
+    e.compiled.insert(name.clone(), compiled)
+    if lint_enabled(e) && !lint_error.is_empty() {
+        return .Err(lint_error)
+    }
+    .Ok(1)
+}
+
+pub fn Engine.add_checked_typed(mut e: Engine, name: str, source: str) -> Result<u64, TemplateError> {
+    match e.add_checked(name, source) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(classify_error(m, name)),
+    }
+}
+
+// Lint one source string for unsafe HTML output positions without
+// rendering it, regardless of this engine's lint mode.
+pub fn Engine.lint(e: Engine, source: str) -> Result<u64, TemplateError> {
+    let compiled = parse_compiled(source)
+    if !compiled.error.is_empty() {
+        return .Err(classify_error(compiled.error, "".clone()))
+    }
+    if !compiled.lint_error.is_empty() {
+        return .Err(classify_error(compiled.lint_error, "".clone()))
+    }
+    .Ok(1)
+}
+
+pub fn Engine.add(mut e: Engine, name: str, source: str) {
+    let _ = e.add_checked(name, source)
+}
+
+pub fn Engine.remove(mut e: Engine, name: str) -> bool {
+    if e.compiled.get_view(name) is .None { return false }
+    let rest = Map.new<str, Compiled>()
+    e.compiled.for_each({ k, v =>
+        if k != name { rest.insert(k.clone(), v.clone()) }
+    })
+    e.compiled = rest
+    true
+}
+
+pub fn Engine.clear(mut e: Engine) {
+    e.compiled = Map.new<str, Compiled>()
+}
+
+pub fn Engine.len(e: Engine) -> u64 {
+    e.compiled.len()
 }
 
 pub fn Engine.render(e: Engine, name: str, context: Map<str, Value>) -> Result<str, str> {
     if !valid_template_name(name) { return .Err("invalid template name: ${name}") }
-    let c = e.compiled.get_view(name)
-    if c is .None { return .Err("template not found: ${name}") }
-    render_root(e, c ?? empty_compiled(), context)
+    match e.compiled.get_view(name) {
+        .Some(c) => render_root(e, c, context),
+        .None => .Err("template not found: ${name}"),
+    }
 }
 
 pub fn Engine.render_str(e: Engine, source: str, context: Map<str, Value>) -> Result<str, str> {
@@ -126,11 +433,39 @@ pub fn render_strict(source: str, context: Map<str, Value>) -> Result<str, str> 
     e.render_str(source, context)
 }
 
+pub fn Engine.render_typed(e: Engine, name: str, context: Map<str, Value>) -> Result<str, TemplateError> {
+    match e.render(name, context) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(classify_error(m, name)),
+    }
+}
+
+pub fn Engine.render_str_typed(e: Engine, source: str, context: Map<str, Value>) -> Result<str, TemplateError> {
+    match e.render_str(source, context) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(classify_error(m, "".clone())),
+    }
+}
+
+pub fn render_typed(source: str, context: Map<str, Value>) -> Result<str, TemplateError> {
+    let e = Engine.new()
+    e.render_str_typed(source, context)
+}
+
+pub fn render_strict_typed(source: str, context: Map<str, Value>) -> Result<str, TemplateError> {
+    let e = Engine.new_strict()
+    e.render_str_typed(source, context)
+}
+
+pub fn lint_template(source: str) -> Result<u64, TemplateError> {
+    let e = Engine.new()
+    e.lint(source)
+}
+
 fn render_root(e: Engine, c: Compiled, context: Map<str, Value>) -> Result<str, str> {
     let cap = if c.source_len < 2048 { 2048 } else if c.source_len > 65536 { 65536 } else { c.source_len }
     let out = std.bytes.Bytes.with_capacity(cap)
     let env = Env {
-        context: context.clone(),
         locals: Vec.new<(str, Value)>(),
         loops: Vec.new<LoopState>(),
         macros: Map.new<str, MacroDefn>(),
@@ -140,9 +475,11 @@ fn render_root(e: Engine, c: Compiled, context: Map<str, Value>) -> Result<str, 
         depth: 0,
         strict: e.strict,
         steps: 0,
-        loop_items: Vec.new<Vec<Value>>(),
+        context_hidden: false,
+        loop_vars: Vec.new<LoopVar>(),
     }
-    let r = render_compiled(e, c, mut env, mut out)
+    let stack = Vec.new<LoopItems>()
+    let r = render_compiled(e, context, mut stack, c, mut env, mut out)
     match r {
         .Ok(_) => {
             let rendered = out.to_str() ?? "".clone()
@@ -183,6 +520,13 @@ enum Filter {
     Date(Vec<Expr>)
     Truncate(Vec<Expr>)
     UrlEncode
+    Url
+    Attr
+    Js
+    Css
+    CssIdent
+    CssUrl
+    Srcdoc
     Json
     Slugify
     Number(Vec<Expr>)
@@ -206,7 +550,7 @@ enum Filter {
 
 enum Node {
     Text(str)
-    Output(Expr)
+    Output(Expr, u64)
     If(Vec<(Expr, bool, Vec<Node>)>)
     For(Vec<str>, Expr, Vec<Node>, Vec<Node>)
     Include(Vec<Expr>, bool, bool)
@@ -233,9 +577,14 @@ struct MacroDefn {
     caller_params: Vec<str>
     caller_locals: Vec<(str, Value)>
     caller_loops: Vec<LoopState>
+    // Owned copies: a MacroDefn must not hold views, since compiled
+    // templates store macro definitions in the engine. Capturing a
+    // call block is the rare path that pays for the copy.
     caller_loop_items: Vec<Vec<Value>>
+    caller_loop_vars: Vec<LoopVar>
     caller_supers: Vec<BlockFrame>
     caller_context: Map<str, Value>
+    caller_macros: Map<str, MacroDefn>
 }
 
 fn macro_defn(params: Vec<(str, Expr, bool)>, body: Vec<Node>) -> MacroDefn {
@@ -249,8 +598,10 @@ fn macro_defn(params: Vec<(str, Expr, bool)>, body: Vec<Node>) -> MacroDefn {
         caller_locals: Vec.new<(str, Value)>(),
         caller_loops: Vec.new<LoopState>(),
         caller_loop_items: Vec.new<Vec<Value>>(),
+        caller_loop_vars: Vec.new<LoopVar>(),
         caller_supers: Vec.new<BlockFrame>(),
         caller_context: Map.new<str, Value>(),
+        caller_macros: Map.new<str, MacroDefn>(),
     }
 }
 
@@ -273,7 +624,12 @@ struct Compiled {
     top_nodes: Vec<Node>
     nodes: Vec<Node>
     error: str
+    // First HTML-context lint violation found at compile time, or
+    // empty. Enforced at render/add time when the engine's lint
+    // policy is on; the annotated output contexts apply regardless.
+    lint_error: str
     source_len: u64
+    child_stray: bool
 }
 
 fn empty_compiled() -> Compiled {
@@ -286,7 +642,9 @@ fn empty_compiled() -> Compiled {
         top_nodes: Vec.new<Node>(),
         nodes: Vec.new<Node>(),
         error: "".clone(),
+        lint_error: "".clone(),
         source_len: 0,
+        child_stray: false,
     }
 }
 
@@ -298,6 +656,44 @@ struct LoopState {
     len: u64
 }
 
+// One active single-variable loop binding, by index into
+// the loop-items stack instead of by cloned value: resolving the loop
+// variable borrows the item in place, so iterating a list of maps
+// clones nothing per iteration. locals_base is the locals depth
+// when the loop was entered; locals pushed inside the body shadow
+// the loop variable, locals below the base are shadowed by it.
+struct LoopVar {
+    name: str
+    items_index: u64
+    item_index: u64
+    locals_base: u64
+}
+
+// The items one active loop walks. A list reached by path from the
+// context (the common case) is borrowed, never cloned; generated
+// or computed items (map keys/pairs, string characters, a filtered
+// or local list) are owned. Borrowed storage is the host context,
+// which outlives the render and is never mutated by it, so the
+// items a loop walks cannot change under it.
+enum LoopItems {
+    Owned(Vec<Value>)
+    Borrowed(view Vec<Value>)
+}
+
+fn loop_items_len(items: LoopItems) -> u64 {
+    match items {
+        .Owned(xs) => xs.len(),
+        .Borrowed(xs) => xs.len(),
+    }
+}
+
+fn loop_item_view(stack: Vec<LoopItems>, items_index: u64, item_index: u64) -> view Value from { stack } {
+    match stack[items_index] {
+        .Owned(xs) => xs[item_index],
+        .Borrowed(xs) => xs[item_index],
+    }
+}
+
 struct BlockFrame {
     name: str
     default_body: Vec<Node>
@@ -307,9 +703,11 @@ struct BlockFrame {
 }
 
 // Mutable render state, threaded through rendering and evaluation so
-// macro calls work in any expression position, not just output.
+// macro calls work in any expression position, not just output. The
+// context is not in here: it is threaded through rendering as a
+// separate borrow (ctx), so rendering never clones it, and a scope
+// that must hide it sets context_hidden instead.
 struct Env {
-    context: Map<str, Value>
     locals: Vec<(str, Value)>
     loops: Vec<LoopState>
     macros: Map<str, MacroDefn>
@@ -322,7 +720,16 @@ struct Env {
     depth: u64
     strict: bool
     steps: u64
-    loop_items: Vec<Vec<Value>>
+    // True inside a scope that must not see the context (a macro
+    // or include without context, a caller body whose captured
+    // context sits in locals instead): path resolution stops at
+    // locals and loop variables and never reaches ctx.
+    context_hidden: bool
+    // Loop variable bindings by index into the loop-items stack,
+    // which is threaded through rendering as its own parameter
+    // next to ctx: borrowed items cannot live inside Env without
+    // the ownership checker refusing unrelated Env mutations.
+    loop_vars: Vec<LoopVar>
 }
 
 fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
@@ -330,7 +737,7 @@ fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
     r.ok()
 }
 
-fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
 
 fn skip_ws(s: str, from: u64) -> u64 {
     let i = from
@@ -409,6 +816,12 @@ fn unquote(tok: str) -> str {
         return decode_escapes(t[1..t.len() - 1].clone())
     }
     t.clone()
+}
+
+fn is_reserved_name(s: str) -> bool {
+    s == "loop" || s == "true" || s == "false" || s == "null" ||
+        s == "none" || s == "and" || s == "or" || s == "not" ||
+        s == "super" || s == "caller" || s == "varargs" || s == "kwargs"
 }
 
 fn is_ident(s: str) -> bool {
@@ -610,6 +1023,44 @@ fn case_map(s: str, upper: bool) -> str {
     buf.to_str() ?? s.clone()
 }
 
+// Length of an HTML entity at byte i ("&lt;", "&#39;", "&#x27;"),
+// or 0 when there is none. Case transforms on safe markup copy
+// entities verbatim so &lt; never becomes &LT;.
+fn entity_len(s: str, i: u64) -> u64 {
+    if i >= s.len() || s.byte(i) != 38 { return 0 }
+    let j = i + 1
+    loop {
+        if j >= s.len() || j > i + 12 { return 0 }
+        let b = s.byte(j)
+        if b == 59 {
+            if j == i + 1 { return 0 }
+            return j - i + 1
+        }
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 35
+        if !ok { return 0 }
+        j = j + 1
+    }
+}
+
+fn case_map_markup(s: str, upper: bool) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let elen = entity_len(s, i)
+        if elen > 0 {
+            buf.push_str(s[i..i + elen])
+            i = i + elen
+            continue
+        }
+        let decoded = decode_cp(s, i)
+        push_cp(mut buf, map_cp_case(decoded.0, upper))
+        i = i + decoded.1
+    }
+    buf.to_str() ?? s.clone()
+}
+
 fn char_count(s: str) -> u64 {
     let n: u64 = 0
     let i: u64 = 0
@@ -674,7 +1125,14 @@ fn value_eq_depth(a: Value, b: Value, depth: u64) -> bool {
             },
             _ => false,
         },
-        _ => display(a) == display(b),
+        // Text and Safe compare by content; every other cross-type
+        // pair is unequal (1 != "1", missing/null != "", true !=
+        // "true", a map != "[object]"), so a template authorization
+        // check cannot be fooled by display-string collisions.
+        .Text(x) => match b { .Text(y) => x == y, .Safe(y) => x == y, _ => false },
+        .Safe(x) => match b { .Text(y) => x == y, .Safe(y) => x == y, _ => false },
+        .Map(_) => false,
+        _ => false,
     }
 }
 
@@ -728,7 +1186,7 @@ fn url_encode(s: str) -> str {
         if i >= s.len() { break }
         let b = s.byte(i)
         let keep = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
-            || b == 45 || b == 95 || b == 46 || b == 126 || b == 47
+            || b == 45 || b == 95 || b == 46 || b == 126
         if keep {
             buf.push_byte(b)
         } else {
@@ -739,6 +1197,115 @@ fn url_encode(s: str) -> str {
         i = i + 1
     }
     buf.to_str() ?? s.clone()
+}
+
+// Validate a URL for use in a quoted href/src attribute: only
+// http, https, mailto, tel, and relative references survive;
+// anything else (javascript:, data:, vbscript:, protocol-relative
+// //host, backslash tricks) becomes "#". Browsers strip tabs and
+// newlines inside a scheme, so they are removed before checking,
+// and characters that could break out of an attribute are
+// percent-encoded. The result is plain text and is still escaped
+// on output; quote the attribute and do not add |raw.
+fn safe_url(raw: str) -> str {
+    let s = raw.trim()
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 9 || b == 10 || b == 13 {
+            // stripped, as browsers do
+        } else if b <= 32 || b == 127 || b == 34 || b == 39 || b == 60 || b == 62 || b == 92 || b == 96 {
+            buf.push_byte(37)
+            buf.push_byte(hex_digit(b / 16))
+            buf.push_byte(hex_digit(b % 16))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    let cleaned = (buf.to_str() ?? "".clone()).trim()
+    if cleaned.is_empty() { return "#".clone() }
+    if cleaned.starts_with("//") || cleaned.starts_with("/%5C") || cleaned.starts_with("%5C") {
+        return "#".clone()
+    }
+    // A colon before any /, ? or # introduces a scheme.
+    let j: u64 = 0
+    loop {
+        if j >= cleaned.len() { break }
+        let b = cleaned.byte(j)
+        if b == 47 || b == 63 || b == 35 { break }
+        if b == 58 {
+            let scheme = case_map(cleaned[0..j].clone(), false)
+            if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
+                return cleaned.clone()
+            }
+            return "#".clone()
+        }
+        j = j + 1
+    }
+    cleaned.clone()
+}
+
+// Encode a value for an unquoted HTML attribute: every character
+// outside a conservative set becomes a numeric entity, which the
+// HTML parser decodes inside the attribute value without letting
+// it split the attribute. The result contains only safe characters
+// and entities, so it is safe markup.
+fn attr_encode(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        let safe_char = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
+            (cp >= 48 && cp <= 57) || cp == 45 || cp == 95 || cp == 46 || cp == 58
+        if safe_char {
+            push_cp(mut buf, cp)
+        } else {
+            buf.push_str("&#${cp};")
+        }
+        i = i + decoded.1
+    }
+    buf.to_str() ?? "".clone()
+}
+
+// Escape a value as a CSS identifier/string fragment: anything
+// outside [a-zA-Z0-9_-] becomes a CSS hex escape. Plain text; it
+// is still escaped on output, and belongs inside <style> only.
+fn css_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        let safe_char = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
+            (cp >= 48 && cp <= 57) || cp == 45 || cp == 95
+        if safe_char && i > 0 {
+            push_cp(mut buf, cp)
+        } else if safe_char && cp >= 48 && cp <= 57 {
+            buf.push_str("\\${cp} ")
+        } else if safe_char {
+            push_cp(mut buf, cp)
+        } else {
+            // CSS escape of the codepoint in hex, space-terminated.
+            let digits = "0123456789abcdef"
+            let hex = "".clone()
+            let n = cp
+            if n == 0 { hex = "0".clone() }
+            loop {
+                if n == 0 { break }
+                hex = "${digits[n % 16..n % 16 + 1]}${hex}"
+                n = n / 16
+            }
+            buf.push_str("\\${hex} ")
+        }
+        i = i + decoded.1
+    }
+    buf.to_str() ?? "".clone()
 }
 
 // ASCII base letter for a Latin-1 accented codepoint, 0 when none.
@@ -791,6 +1358,34 @@ fn title_case(s: str) -> str {
     let word_start = true
     loop {
         if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        i = i + decoded.1
+        let is_letter = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
+            (cp >= 192 && cp <= 255 && cp != 215 && cp != 247) || cp >= 256
+        if is_letter {
+            push_cp(mut buf, map_cp_case(cp, word_start))
+            word_start = false
+        } else {
+            push_cp(mut buf, cp)
+            word_start = cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 45 || cp == 95
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn title_case_markup(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let word_start = true
+    loop {
+        if i >= s.len() { break }
+        let elen = entity_len(s, i)
+        if elen > 0 {
+            buf.push_str(s[i..i + elen])
+            i = i + elen
+            continue
+        }
         let decoded = decode_cp(s, i)
         let cp = decoded.0
         i = i + decoded.1
@@ -879,6 +1474,15 @@ fn json_escape_into(mut buf: std.bytes.Bytes, s: str) {
     let start: u64 = 0
     loop {
         if i >= s.len() { break }
+        // U+2028/U+2029 are line terminators in script data.
+        if i + 2 < s.len() && s.byte(i) == 226 && s.byte(i + 1) == 128 &&
+            (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            if i > start { buf.push_str(s[start..i]) }
+            buf.push_str(if s.byte(i + 2) == 168 { "\\u2028" } else { "\\u2029" })
+            i = i + 3
+            start = i
+            continue
+        }
         let b = s.byte(i)
         let rep = if b == 34 { "\\\"" }
             else if b == 92 { "\\\\" }
@@ -889,6 +1493,9 @@ fn json_escape_into(mut buf: std.bytes.Bytes, s: str) {
             else if b == 62 { "\\u003e" }
             else if b == 38 { "\\u0026" }
             else if b == 39 { "\\u0027" }
+            else if b == 32 { "\\u0020" }
+            else if b == 61 { "\\u003d" }
+            else if b == 96 { "\\u0060" }
             else { "" }
         if !rep.is_empty() || b < 32 {
             if i > start { buf.push_str(s[start..i]) }
@@ -905,6 +1512,25 @@ fn json_escape_into(mut buf: std.bytes.Bytes, s: str) {
     }
     if s.len() > start { buf.push_str(s[start..s.len()]) }
     buf.push_byte(34)
+}
+
+fn value_has_nonfinite(v: Value, depth: u64) -> bool {
+    if depth > 128 { return false }
+    match v {
+        .Float(f) => f != f || f > 1.0e308 || f < -1.0e308,
+        .List(xs) => {
+            for x in xs { if value_has_nonfinite(x, depth + 1) { return true } }
+            false
+        },
+        .Map(m) => {
+            let found = false
+            m.for_each({ _k, val =>
+                if value_has_nonfinite(val, depth + 1) { found = true }
+            })
+            found
+        },
+        _ => false,
+    }
 }
 
 fn json_encode(v: Value) -> str {
@@ -1020,9 +1646,9 @@ fn sort_values(xs: Vec<Value>) -> Vec<Value> {
 
 // Evaluate a filter argument, or the fallback when the argument was
 // not written.
-fn filter_arg(e: Engine, mut env: Env, args: Vec<Expr>, index: u64, fallback: Value) -> Result<Value, str> {
+fn filter_arg(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, args: Vec<Expr>, index: u64, fallback: Value) -> Result<Value, str> {
     if index >= args.len() { return .Ok(fallback.clone()) }
-    eval_expr(e, mut env, args[index])
+    eval_expr(e, ctx, mut stack, mut env, args[index])
 }
 
 // Apply one filter. Returns (value, raw); a safe input stays safe
@@ -1030,34 +1656,53 @@ fn filter_arg(e: Engine, mut env: Env, args: Vec<Expr>, index: u64, fallback: Va
 // new text a filter mixes into safe markup (a join separator or
 // item, a replace argument) is escaped first unless it is itself
 // safe. Escaping safe markup is a no-op, so escape is idempotent.
-fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
+fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
     let was_safe = is_safe(v)
     match filter {
-        .Raw => match v {
+        .Raw => {
+            if !e.allow_raw {
+                return .Err("raw filter is disabled on this engine".clone())
+            }
+            if env.strict {
+                let composite = match v { .List(_) => true, .Map(_) => true, _ => false }
+                if composite {
+                    return .Err("raw filter needs a string, not a list or map".clone())
+                }
+            }
+            match v {
             // Marking text safe is a value change, not just an output
             // flag, so later filters see the safe type and escape
             // anything they mix in.
             .Text(t) => .Ok((.Safe(t.clone()), true)),
             .Safe(_) => .Ok((v.clone(), true)),
-            _ => .Ok((v.clone(), true)),
+                _ => .Ok((v.clone(), true)),
+            }
         },
         .Escape => {
             if was_safe { return .Ok((v.clone(), true)) }
             .Ok((.Safe(escape_value(v)), true))
         },
-        .Upper => .Ok((text_or_safe(case_map(display(v), true), was_safe), was_safe)),
-        .Lower => .Ok((text_or_safe(case_map(display(v), false), was_safe), was_safe)),
+        .Upper => .Ok((text_or_safe(if was_safe { case_map_markup(display(v), true) } else { case_map(display(v), true) }, was_safe), was_safe)),
+        .Lower => .Ok((text_or_safe(if was_safe { case_map_markup(display(v), false) } else { case_map(display(v), false) }, was_safe), was_safe)),
         .Capitalize => {
             let s = display(v)
             if s.is_empty() { return .Ok((v.clone(), was_safe)) }
             let end = first_char_end(s)
             let head = case_map(s[0..end].clone(), true)
-            let tail = case_map(s[end..s.len()].clone(), false)
+            let tail = if was_safe {
+                case_map_markup(s[end..s.len()].clone(), false)
+            } else {
+                case_map(s[end..s.len()].clone(), false)
+            }
             .Ok((text_or_safe("${head}${tail}", was_safe), was_safe))
         },
-        .Title => .Ok((text_or_safe(title_case(display(v)), was_safe), was_safe)),
+        .Title => .Ok((text_or_safe(if was_safe { title_case_markup(display(v)) } else { title_case(display(v)) }, was_safe), was_safe)),
         .Trim => .Ok((text_or_safe(display(v).trim(), was_safe), was_safe)),
         .Length => {
+            if env.strict {
+                let sized = match v { .Text(_) => true, .Safe(_) => true, .List(_) => true, .Map(_) => true, _ => false }
+                if !sized { return .Err("length filter needs a string, list, or map".clone()) }
+            }
             let n = match v {
                 .Text(s) => char_count(s),
                 .Safe(s) => char_count(s),
@@ -1068,14 +1713,31 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
             .Ok((.Int(n.to_i64()), false))
         },
         .Default(args) => {
-            if truthy(v) { return .Ok((v.clone(), was_safe)) }
-            let d = filter_arg(e, mut env, args, 0, .Text("".clone()))
+            // Jinja semantics: the fallback replaces an undefined /
+            // null value, or any falsy value when the second
+            // argument is true. 0, false and "" are real values.
+            let use_boolean = false
+            if args.len() > 1 {
+                let b = filter_arg(e, ctx, mut stack, mut env, args, 1, .Bool(false))
+                if b is .Err(msg) { return .Err(msg.clone()) }
+                let bv = match b { .Ok(x) => x, .Err(_) => Value.Null }
+                match bv {
+                    .Bool(flag) => { use_boolean = flag },
+                    _ => return .Err("default second argument must be a boolean".clone()),
+                }
+            }
+            let missing = matches_null(v)
+            if !missing && !(use_boolean && !truthy(v)) {
+                return .Ok((v.clone(), was_safe))
+            }
+            let d = filter_arg(e, ctx, mut stack, mut env, args, 0, .Text("".clone()))
             if d is .Err(msg) { return .Err(msg.clone()) }
             let value = match d { .Ok(x) => x, .Err(_) => Value.Null }
-            .Ok((value.clone(), is_safe(value)))
+            let value_safe = is_safe(value)
+            .Ok((value, value_safe))
         },
         .Join(args) => {
-            let sep_r = filter_arg(e, mut env, args, 0, .Text(", ".clone()))
+            let sep_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Text(", ".clone()))
             if sep_r is .Err(msg) { return .Err(msg.clone()) }
             let sep_value = match sep_r { .Ok(x) => x, .Err(_) => Value.Null }
             let sep = match sep_value {
@@ -1097,7 +1759,7 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
             .Ok((.Safe(std.text.join(parts, sep)), true))
         },
         .Date(args) => {
-            let fmt_r = filter_arg(e, mut env, args, 0, .Text("%Y-%m-%d".clone()))
+            let fmt_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Text("%Y-%m-%d".clone()))
             if fmt_r is .Err(msg) { return .Err(msg.clone()) }
             let fmt_value = match fmt_r { .Ok(x) => x, .Err(_) => Value.Null }
             let fmt = match fmt_value {
@@ -1107,13 +1769,18 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
             }
             let secs = match v {
                 .Int(n) => n,
-                .Float(f) => f.to_i64(),
+                .Float(f) => if f != f || f > 253402300799.0 || f < -62167219200.0 {
+                    return .Err("date filter timestamp out of supported range".clone())
+                } else { f.to_i64() },
                 _ => return .Err("date filter needs a unix timestamp number".clone()),
+            }
+            if secs > 253402300799 || secs < -62167219200 {
+                return .Err("date filter timestamp out of supported range".clone())
             }
             .Ok((.Text(format_date(secs, fmt)), false))
         },
         .Truncate(args) => {
-            let n_r = filter_arg(e, mut env, args, 0, .Int(255))
+            let n_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Int(255))
             if n_r is .Err(msg) { return .Err(msg.clone()) }
             let n_val = match n_r { .Ok(x) => x, .Err(_) => Value.Null }
             let n = match n_val {
@@ -1122,7 +1789,7 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
                 } else { x.to_u64() },
                 _ => return .Err("truncate length must be a non-negative integer".clone()),
             }
-            let end_r = filter_arg(e, mut env, args, 1, .Text("...".clone()))
+            let end_r = filter_arg(e, ctx, mut stack, mut env, args, 1, .Text("...".clone()))
             if end_r is .Err(msg) { return .Err(msg.clone()) }
             let end_value = match end_r { .Ok(x) => x, .Err(_) => Value.Null }
             let end = match end_value {
@@ -1133,13 +1800,48 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
             .Ok((text_or_safe(truncate_str(display(v), n, end), was_safe), was_safe))
         },
         .UrlEncode => .Ok((.Text(url_encode(display(v))), false)),
-        .Json => .Ok((.Safe(json_encode(v)), true)),
+                // JSON is plain text, not safe markup: its structural quotes
+        // must be escaped like any other text or they break out of a
+        // quoted HTML attribute (title="{{ x | json }}"). Inside a
+        // <script> element write {{ x | json | raw }} explicitly;
+        // the encoder escapes <, >, &, ', space, = and backtick as
+        // \uXXXX, so the raw form cannot close the script element.
+        .Json => {
+            if value_has_nonfinite(v, 0) {
+                return .Err("JsonNonFinite: json filter cannot encode NaN or Infinity".clone())
+            }
+            .Ok((.Text(json_encode(v)), false))
+        },
+        .Url => .Ok((.Text(safe_url(display(v))), false)),
+        .Attr => .Ok((.Safe(attr_encode(display(v))), true)),
+        // A quoted JS string literal; plain text like json, so use
+        // |js|raw inside <script> and never in an attribute.
+        .Js => .Ok((.Text(json_encode(.Text(display(v)))), false)),
+        .Css => .Ok((.Text(css_escape(display(v))), false)),
+        .CssIdent => .Ok((.Text(css_escape(display(v))), false)),
+        // CSS url() value: scheme validation first (javascript:,
+        // data:text/html, and //host become "#"), then CSS escaping,
+        // so the unquoted form cannot close url() or the style
+        // element and needs no quotes to break an attribute with.
+        .CssUrl => .Ok((.Text(css_escape(safe_url(display(v)))), false)),
+        // srcdoc is entity-decoded into a nested document, so only
+        // already-safe HTML may be encoded into it.
+        .Srcdoc => {
+            if !was_safe {
+                return .Err("srcdoc filter needs safe html input, not plain text".clone())
+            }
+            .Ok((.Safe(escape_html(display(v))), true))
+        },
         .Slugify => .Ok((.Text(slugify(display(v))), false)),
         .Number(args) => {
-            let d_r = filter_arg(e, mut env, args, 0, .Int(0))
+            let d_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Int(0))
             if d_r is .Err(msg) { return .Err(msg.clone()) }
             if to_number(v) is .None {
                 return .Err("number filter needs a number".clone())
+            }
+            let numeric = to_number(v) ?? 0.0
+            if numeric != numeric || numeric > 9007199254740991.0 || numeric < -9007199254740991.0 {
+                return .Err("number filter value is not finite or exceeds exact integer range".clone())
             }
             let d_val = match d_r { .Ok(x) => x, .Err(_) => Value.Null }
             let d = match d_val {
@@ -1151,10 +1853,10 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
             .Ok((.Text(number_format(v, d)), false))
         },
         .Replace(args) => {
-            let from_r = filter_arg(e, mut env, args, 0, .Text("".clone()))
+            let from_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Text("".clone()))
             if from_r is .Err(msg) { return .Err(msg.clone()) }
             let from_value = match from_r { .Ok(x) => x, .Err(_) => Value.Null }
-            let to_r = filter_arg(e, mut env, args, 1, .Text("".clone()))
+            let to_r = filter_arg(e, ctx, mut stack, mut env, args, 1, .Text("".clone()))
             if to_r is .Err(msg) { return .Err(msg.clone()) }
             let to_value = match to_r { .Ok(x) => x, .Err(_) => Value.Null }
             // On safe markup both arguments are escaped first (unless
@@ -1178,7 +1880,8 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
         .First => match v {
             .List(xs) => {
                 let item = if xs.is_empty() { Value.Null } else { xs[0].clone() }
-                .Ok((item.clone(), is_safe(item)))
+                let item_safe = is_safe(item)
+                .Ok((item, item_safe))
             },
             .Text(s) => .Ok((first_char_value(s, false), false)),
             .Safe(s) => .Ok((first_char_value(s, true), true)),
@@ -1187,7 +1890,8 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
         .Last => match v {
             .List(xs) => {
                 let item = if xs.is_empty() { Value.Null } else { xs[xs.len() - 1].clone() }
-                .Ok((item.clone(), is_safe(item)))
+                let item_safe = is_safe(item)
+                .Ok((item, item_safe))
             },
             .Text(s) => .Ok((last_char_value(s, false), false)),
             .Safe(s) => .Ok((last_char_value(s, true), true)),
@@ -1203,7 +1907,11 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
         .Abs => match v {
             .Int(n) => .Ok((.Int(if n < 0 { 0 - n } else { n }), false)),
             .Float(f) => .Ok((.Float(if f < 0.0 { 0.0 - f } else { f }), false)),
-            _ => .Ok((.Int(0), false)),
+            _ => if env.strict {
+                .Err("abs filter needs a number".clone())
+            } else {
+                .Ok((.Int(0), false))
+            },
         },
         .IntConv => {
             let n = to_number(v) ?? 0.0
@@ -1252,11 +1960,13 @@ fn apply_filter(e: Engine, mut env: Env, v: Value, filter: Filter) -> Result<(Va
         },
         .Min => {
             let item = min_max_value(v, true)
-            .Ok((item.clone(), is_safe(item)))
+            let item_safe = is_safe(item)
+            .Ok((item, item_safe))
         },
         .Max => {
             let item = min_max_value(v, false)
-            .Ok((item.clone(), is_safe(item)))
+            let item_safe = is_safe(item)
+            .Ok((item, item_safe))
         },
         .WordCount => {
             let n: u64 = 0
@@ -1714,7 +2424,7 @@ fn expr_postfix_value(mut p: ExprParser, move start: Expr) -> Expr {
     let value = start
     let filters = Vec.new<Filter>()
     loop {
-        if filters.len() > 200 {
+        if filters.len() >= 32 {
             p.failed = true
             p.message = "expression nested too deep".clone()
             return value
@@ -1787,18 +2497,25 @@ fn expr_filter(mut p: ExprParser) -> Filter {
 
 // (min, max) argument counts per filter; .None for an unknown name.
 fn filter_arity(name: str) -> Option<(u64, u64)> {
-    if name == "default" || name == "d" || name == "join" || name == "date" || name == "number" {
+    if name == "join" || name == "date" || name == "number" {
         return .Some((0, 1))
     }
+    if name == "default" || name == "d" { return .Some((0, 2)) }
     if name == "truncate" { return .Some((0, 2)) }
     if name == "replace" { return .Some((2, 2)) }
-    let zero = ["raw", "safe", "escape", "e", "upper", "lower", "capitalize",
-        "title", "trim", "length", "len", "count", "urlencode", "json",
-        "tojson", "slugify", "first", "last", "reverse", "abs", "int",
-        "float", "string", "list", "sort", "unique", "sum", "min", "max",
-        "wordcount", "striptags"]
-    for known in zero {
-        if name == known { return .Some((0, 0)) }
+    if name == "raw" || name == "safe" || name == "escape" || name == "e" ||
+        name == "upper" || name == "lower" || name == "capitalize" ||
+        name == "title" || name == "trim" || name == "length" ||
+        name == "len" || name == "count" || name == "urlencode" || name == "url" ||
+        name == "attr" || name == "js" || name == "css" || name == "cssident" || name == "cssurl" ||
+        name == "srcdoc" || name == "urlsegment" || name == "query" ||
+        name == "json" || name == "tojson" || name == "slugify" ||
+        name == "first" || name == "last" || name == "reverse" ||
+        name == "abs" || name == "int" || name == "float" ||
+        name == "string" || name == "list" || name == "sort" ||
+        name == "unique" || name == "sum" || name == "min" ||
+        name == "max" || name == "wordcount" || name == "striptags" {
+        return .Some((0, 0))
     }
     .None
 }
@@ -1813,6 +2530,14 @@ fn filter_by_name(name: str, args: Vec<Expr>) -> Option<Filter> {
     if name == "trim" { return .Some(.Trim) }
     if name == "length" || name == "len" || name == "count" { return .Some(.Length) }
     if name == "urlencode" { return .Some(.UrlEncode) }
+    if name == "url" { return .Some(.Url) }
+    if name == "attr" { return .Some(.Attr) }
+    if name == "js" { return .Some(.Js) }
+    if name == "css" { return .Some(.Css) }
+    if name == "cssident" { return .Some(.CssIdent) }
+    if name == "cssurl" { return .Some(.CssUrl) }
+    if name == "srcdoc" { return .Some(.Srcdoc) }
+    if name == "urlsegment" || name == "query" { return .Some(.UrlEncode) }
     if name == "json" || name == "tojson" { return .Some(.Json) }
     if name == "slugify" { return .Some(.Slugify) }
     if name == "first" { return .Some(.First) }
@@ -1846,6 +2571,9 @@ fn parse_filter_chain(text: str) -> Result<Vec<Filter>, str> {
     let filters = Vec.new<Filter>()
     filters.push(expr_filter(mut p))
     loop {
+        if filters.len() >= 32 {
+            return .Err("filter chain exceeds 32 filter budget".clone())
+        }
         expr_skip_ws(mut p)
         if p.pos >= p.src.len() || p.src.byte(p.pos) != 124 { break }
         p.pos = p.pos + 1
@@ -2122,28 +2850,64 @@ fn walk_path(cur: Value, parts: Vec<str>, j: u64) -> Option<view Value> from { c
     }
 }
 
-// Borrowed path resolution: no clone of intermediate maps/lists.
-fn resolve_path(mut env: Env, parts: Vec<str>) -> Option<Value> {
+// Borrowed path resolution: no clone of the value found, however
+// large. Scope order, innermost first: locals pushed inside the
+// innermost loop body, that loop's variable, locals pushed inside
+// the next loop out, its variable, and so on down to the locals
+// below every loop, then the context. A name found in any scope
+// shadows outer scopes even when the rest of the path is missing.
+fn resolve_path_view(ctx: Map<str, Value>, env: Env, stack: Vec<LoopItems>, parts: Vec<str>) -> Option<view Value> from { ctx, env, stack } {
     if parts.is_empty() { return .None }
-    let i = env.locals.len()
+    let lv = env.loop_vars.len()
+    let local_hi = env.locals.len()
     loop {
-        if i == 0 { break }
-        i = i - 1
-        if env.locals[i].0 == parts[0] {
-            let r = walk_path(env.locals[i].1, parts, 1)
-            return match r { .Some(v) => .Some(v.to_owned()), .None => .None }
+        let local_lo = if lv > 0 { env.loop_vars[lv - 1].locals_base } else { 0 }
+        let i = local_hi
+        loop {
+            if i <= local_lo { break }
+            i = i - 1
+            if env.locals[i].0 == parts[0] {
+                return walk_path(env.locals[i].1, parts, 1)
+            }
         }
+        if lv == 0 { break }
+        let binding = env.loop_vars[lv - 1]
+        if binding.name == parts[0] {
+            let item = loop_item_view(stack, binding.items_index, binding.item_index)
+            return walk_path(item, parts, 1)
+        }
+        local_hi = local_lo
+        lv = lv - 1
     }
-    match env.context.get_view(parts[0]) {
-        .Some(v) => {
-            let r = walk_path(v, parts, 1)
-            match r { .Some(x) => .Some(x.to_owned()), .None => .None }
-        },
+    if env.context_hidden { return .None }
+    match ctx.get_view(parts[0]) {
+        .Some(v) => walk_path(v, parts, 1),
         .None => .None,
     }
 }
 
-fn loop_value(mut env: Env, parts: Vec<str>) -> Option<Value> {
+// True when a local or loop variable shadows this name, so a path
+// starting with it does not resolve into the context.
+fn path_shadowed(env: Env, name: str) -> bool {
+    for local in env.locals {
+        if local.0 == name { return true }
+    }
+    for binding in env.loop_vars {
+        if binding.name == name { return true }
+    }
+    false
+}
+
+// Owned path resolution for expression positions that need a value:
+// only the leaf found is cloned, never the scopes it was found in.
+fn resolve_path(ctx: Map<str, Value>, env: Env, stack: Vec<LoopItems>, parts: Vec<str>) -> Option<Value> {
+    match resolve_path_view(ctx, env, stack, parts) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+fn loop_value(env: Env, stack: Vec<LoopItems>, parts: Vec<str>) -> Option<Value> {
     if env.loops.is_empty() || parts.len() < 2 { return .None }
     let top = env.loops[env.loops.len() - 1]
     let field = parts[1]
@@ -2158,36 +2922,65 @@ fn loop_value(mut env: Env, parts: Vec<str>) -> Option<Value> {
     if field == "depth0" { return .Some(.Int((env.loops.len() - 1).to_i64())) }
     if field == "previtem" {
         if top.index == 0 { return .Some(.Null) }
-        return .Some(env.loop_items[env.loop_items.len() - 1][top.index - 1].clone())
+        let item = loop_item_view(stack, stack.len() - 1, top.index - 1)
+        return match walk_path(item, parts, 2) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
     }
     if field == "nextitem" {
         if top.index + 1 >= top.len { return .Some(.Null) }
-        return .Some(env.loop_items[env.loop_items.len() - 1][top.index + 1].clone())
+        let item = loop_item_view(stack, stack.len() - 1, top.index + 1)
+        return match walk_path(item, parts, 2) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
     }
     .None
 }
 
-fn path_defined(mut env: Env, parts: Vec<str>) -> bool {
-    if !parts.is_empty() && parts[0] == "loop" && loop_value(mut env, parts).is_some() {
-        return true
+fn path_defined(ctx: Map<str, Value>, env: Env, stack: Vec<LoopItems>, parts: Vec<str>) -> bool {
+    if !parts.is_empty() && parts[0] == "loop" && parts.len() >= 2 && !env.loops.is_empty() {
+        return loop_value(env, stack, parts).is_some()
     }
-    resolve_path(mut env, parts).is_some()
+    resolve_path_view(ctx, env, stack, parts).is_some()
+}
+
+// Truthiness without cloning: a path condition reads the value in
+// place (a list or map condition used to deep-clone it), anything
+// else evaluates as before. Strict undefined is an error, as in
+// eval_expr; loop.* paths keep their loop_value meaning.
+fn eval_truthy(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, expr: Expr) -> Result<bool, str> {
+    if expr is .Path(parts) && (parts.is_empty() || parts[0] != "loop" || env.loops.is_empty()) {
+        match resolve_path_view(ctx, env, stack, parts) {
+            .Some(v) => return .Ok(truthy(v)),
+            .None => {
+                if env.strict { return .Err(undefined_error(parts)) }
+                return .Ok(false)
+            },
+        }
+    }
+    let v = eval_expr(e, ctx, mut stack, mut env, expr)
+    if v is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(truthy(match v { .Ok(x) => x, .Err(_) => Value.Null }))
 }
 
 fn undefined_error(parts: Vec<str>) -> str {
     "undefined variable: ${std.text.join(parts, ".")}"
 }
 
-fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
+fn eval_expr(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, expr: Expr) -> Result<Value, str> {
     match expr {
         .Lit(v) => .Ok(v.clone()),
         .Path(parts) => {
-            if !parts.is_empty() && parts[0] == "loop" {
-                let lv = loop_value(mut env, parts)
-                if lv is .Some(v) { return .Ok(v.clone()) }
+            if !parts.is_empty() && parts[0] == "loop" && parts.len() >= 2 && !env.loops.is_empty() {
+                let lv = loop_value(env, stack, parts)
+                if lv is .Some(v) { return .Ok(v) }
+                if env.strict { return .Err(undefined_error(parts)) }
+                return .Ok(Value.Null)
             }
-            match resolve_path(mut env, parts) {
-                .Some(v) => .Ok(v.clone()),
+            match resolve_path(ctx, env, stack, parts) {
+                .Some(v) => .Ok(v),
                 .None => if env.strict {
                     .Err(undefined_error(parts))
                 } else {
@@ -2196,39 +2989,63 @@ fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
             }
         },
         .Not(inner) => {
-            let v = eval_expr(e, mut env, inner[0])
+            let v = eval_truthy(e, ctx, mut stack, mut env, inner[0])
             if v is .Err(msg) { return .Err(msg.clone()) }
-            .Ok(.Bool(!truthy(match v { .Ok(x) => x, .Err(_) => Value.Null })))
+            .Ok(.Bool(!(match v { .Ok(x) => x, .Err(_) => false })))
         },
         .And(parts) => {
-            for part in parts {
-                let v = eval_expr(e, mut env, part)
+            let part_index: u64 = 0
+            loop {
+                if part_index >= parts.len() { break }
+                let part = parts[part_index].clone()
+                part_index = part_index + 1
+                let v = eval_truthy(e, ctx, mut stack, mut env, part)
                 if v is .Err(msg) { return .Err(msg.clone()) }
-                if !truthy(match v { .Ok(x) => x, .Err(_) => Value.Null }) { return .Ok(.Bool(false)) }
+                if !(match v { .Ok(x) => x, .Err(_) => false }) { return .Ok(.Bool(false)) }
             }
             .Ok(.Bool(true))
         },
         .Or(parts) => {
-            for part in parts {
-                let v = eval_expr(e, mut env, part)
+            let part_index: u64 = 0
+            loop {
+                if part_index >= parts.len() { break }
+                let part = parts[part_index].clone()
+                part_index = part_index + 1
+                let v = eval_truthy(e, ctx, mut stack, mut env, part)
                 if v is .Err(msg) { return .Err(msg.clone()) }
-                if truthy(match v { .Ok(x) => x, .Err(_) => Value.Null }) { return .Ok(.Bool(true)) }
+                if match v { .Ok(x) => x, .Err(_) => false } { return .Ok(.Bool(true)) }
             }
             .Ok(.Bool(false))
         },
         .Cmp(op, pair) => {
-            let a = eval_expr(e, mut env, pair[0])
+            let a = eval_expr(e, ctx, mut stack, mut env, pair[0])
             if a is .Err(msg) { return .Err(msg.clone()) }
-            let b = eval_expr(e, mut env, pair[1])
+            let b = eval_expr(e, ctx, mut stack, mut env, pair[1])
             if b is .Err(msg) { return .Err(msg.clone()) }
-            .Ok(.Bool(compare(op, match a { .Ok(x) => x, .Err(_) => Value.Null }, match b { .Ok(x) => x, .Err(_) => Value.Null })))
+            let av = match a { .Ok(x) => x, .Err(_) => Value.Null }
+            let bv = match b { .Ok(x) => x, .Err(_) => Value.Null }
+            if env.strict && (op == "<" || op == "<=" || op == ">" || op == ">=") {
+                let a_num = match av { .Int(_) => true, .Float(_) => true, _ => false }
+                let b_num = match bv { .Int(_) => true, .Float(_) => true, _ => false }
+                let a_text = match av { .Text(_) => true, .Safe(_) => true, _ => false }
+                let b_text = match bv { .Text(_) => true, .Safe(_) => true, _ => false }
+                if !(a_num && b_num) && !(a_text && b_text) {
+                    return .Err("cannot order ${type_name(av)} against ${type_name(bv)} in strict mode")
+                }
+                let na = to_number(av) ?? 0.0
+                let nb = to_number(bv) ?? 0.0
+                if a_num && (na != na || nb != nb) {
+                    return .Err("cannot order NaN in strict mode".clone())
+                }
+            }
+            .Ok(.Bool(compare(op, av, bv)))
         },
-        .Bin(op, parts) => eval_bin(e, mut env, op, parts),
+        .Bin(op, parts) => eval_bin(e, ctx, mut stack, mut env, op, parts),
         .Defined(inner, negated) => {
             let defined = match inner[0] {
-                .Path(parts) => path_defined(mut env, parts),
+                .Path(parts) => path_defined(ctx, env, stack, parts),
                 _ => {
-                    let v = eval_expr(e, mut env, inner[0])
+                    let v = eval_expr(e, ctx, mut stack, mut env, inner[0])
                     if v is .Err(msg) { return .Err(msg.clone()) }
                     match v { .Ok(x) => !matches_null(x), .Err(_) => false }
                 },
@@ -2237,15 +3054,19 @@ fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
         },
         .ListLit(items) => {
             let out = Vec.new<Value>()
-            for item in items {
-                let v = eval_expr(e, mut env, item)
+            let item_index: u64 = 0
+            loop {
+                if item_index >= items.len() { break }
+                let item = items[item_index].clone()
+                item_index = item_index + 1
+                let v = eval_expr(e, ctx, mut stack, mut env, item)
                 if v is .Err(msg) { return .Err(msg.clone()) }
                 out.push((match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
             }
             .Ok(.List(out))
         },
         .Filtered(inner, filters) => {
-            let r = eval_filtered(e, mut env, inner[0], filters)
+            let r = eval_filtered(e, ctx, mut stack, mut env, inner[0], filters)
             if r is .Err(msg) { return .Err(msg.clone()) }
             let pair = match r { .Ok(x) => x, .Err(_) => (Value.Null, false) }
             if pair.1 && !is_safe(pair.0) {
@@ -2267,12 +3088,25 @@ fn eval_expr(e: Engine, mut env: Env, expr: Expr) -> Result<Value, str> {
                     }
                 }
                 let top = env.loops[env.loops.len() - 1]
-                return eval_expr(e, mut env, args[top.index % args.len()].1)
+                return eval_expr(e, ctx, mut stack, mut env, args[top.index % args.len()].1)
             }
-            let r = render_macro_call(e, mut env, name, args)
+            let r = render_macro_call(e, ctx, mut stack, mut env, name, args)
             if r is .Err(msg) { return .Err(msg.clone()) }
             .Ok(.Safe(match r { .Ok(v) => v, .Err(_) => "".clone() }))
         },
+    }
+}
+
+fn type_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Float(_) => "float",
+        .Text(_) => "string",
+        .Safe(_) => "string",
+        .List(_) => "list",
+        .Map(_) => "map",
     }
 }
 
@@ -2299,19 +3133,19 @@ fn concat_values(a: Value, b: Value) -> Result<Value, str> {
     .Ok(.Text(joined))
 }
 
-fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value, str> {
+fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value, str> {
     if op == "?:" {
-        let cond = eval_expr(e, mut env, parts[1])
+        let cond = eval_expr(e, ctx, mut stack, mut env, parts[1])
         if cond is .Err(msg) { return .Err(msg.clone()) }
         if truthy(match cond { .Ok(x) => x, .Err(_) => Value.Null }) {
-            return eval_expr(e, mut env, parts[0])
+            return eval_expr(e, ctx, mut stack, mut env, parts[0])
         }
-        return eval_expr(e, mut env, parts[2])
+        return eval_expr(e, ctx, mut stack, mut env, parts[2])
     }
-    let a_r = eval_expr(e, mut env, parts[0])
+    let a_r = eval_expr(e, ctx, mut stack, mut env, parts[0])
     if a_r is .Err(msg) { return .Err(msg.clone()) }
     let a = match a_r { .Ok(x) => x, .Err(_) => Value.Null }
-    let b_r = eval_expr(e, mut env, parts[1])
+    let b_r = eval_expr(e, ctx, mut stack, mut env, parts[1])
     if b_r is .Err(msg) { return .Err(msg.clone()) }
     let b = match b_r { .Ok(x) => x, .Err(_) => Value.Null }
     if op == "~" {
@@ -2336,7 +3170,7 @@ fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value,
     let x = to_number(a)
     let y = to_number(b)
     if x is .None || y is .None {
-        return .Err("cannot apply ${op} to ${display(a)} and ${display(b)}")
+        return .Err("cannot apply ${op} to ${type_name(a)} and ${type_name(b)}")
     }
     let xv = x ?? 0.0
     let yv = y ?? 0.0
@@ -2399,26 +3233,65 @@ fn eval_bin(e: Engine, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value,
     .Err("unknown operator: ${op}")
 }
 
-fn eval_filtered(e: Engine, mut env: Env, expr: Expr, filters: Vec<Filter>) -> Result<(Value, bool), str> {
+fn eval_filtered(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, expr: Expr, filters: Vec<Filter>) -> Result<(Value, bool), str> {
     // In strict mode the default filter still rescues an undefined
     // path it is applied to directly; any other filter on an
     // undefined value is an error, as is a default further down a
     // chain after another filter already consumed the value.
     let rescued = false
     if env.strict && !filters.is_empty() && filters[0] is .Default(_) {
-        if expr is .Path(parts) && !path_defined(mut env, parts) {
+        if expr is .Path(parts) && !path_defined(ctx, env, stack, parts) {
             rescued = true
         }
     }
     let v = Value.Null
-    if !rescued {
-        let v_r = eval_expr(e, mut env, expr)
-        if v_r is .Err(msg) { return .Err(msg.clone()) }
-        v = match v_r { .Ok(x) => x, .Err(_) => Value.Null }
+    let raw = false
+    let first_filter: u64 = 0
+    // A leading length filter on a path measures the borrowed value
+    // in place: {{ users | length }} must not clone the whole list
+    // to count it. An undefined path falls through to the ordinary
+    // evaluation, which keeps the strict/lenient meaning.
+    if !filters.is_empty() && filters[0] is .Length {
+        if expr is .Path(parts) && (parts.is_empty() || parts[0] != "loop" || env.loops.is_empty()) {
+            match resolve_path_view(ctx, env, stack, parts) {
+                .Some(borrowed) => {
+                    if env.strict {
+                        let sized = match borrowed {
+                            .Text(_) => true, .Safe(_) => true,
+                            .List(_) => true, .Map(_) => true, _ => false,
+                        }
+                        if !sized {
+                            return .Err("length filter needs a string, list, or map".clone())
+                        }
+                    }
+                    let n = match borrowed {
+                        .Text(t) => char_count(t),
+                        .Safe(t) => char_count(t),
+                        .List(xs) => xs.len(),
+                        .Map(m) => m.len(),
+                        _ => 0,
+                    }
+                    v = .Int(n.to_i64())
+                    first_filter = 1
+                },
+                .None => {},
+            }
+        }
     }
-    let raw = is_safe(v)
-    for f in filters {
-        let r = apply_filter(e, mut env, v, f)
+    if first_filter == 0 {
+        if !rescued {
+            let v_r = eval_expr(e, ctx, mut stack, mut env, expr)
+            if v_r is .Err(msg) { return .Err(msg.clone()) }
+            v = match v_r { .Ok(x) => x, .Err(_) => Value.Null }
+        }
+        raw = is_safe(v)
+    }
+    let filter_index = first_filter
+    loop {
+        if filter_index >= filters.len() { break }
+        let f = filters[filter_index]
+        filter_index = filter_index + 1
+        let r = apply_filter(e, ctx, mut stack, mut env, v, f)
         if r is .Err(msg) { return .Err(msg.clone()) }
         let pair = match r { .Ok(x) => x, .Err(_) => (Value.Null, false) }
         v = pair.0
@@ -2430,39 +3303,103 @@ fn eval_filtered(e: Engine, mut env: Env, expr: Expr, filters: Vec<Filter>) -> R
     .Ok((v, raw))
 }
 
-fn eval_output(e: Engine, mut env: Env, expr: Expr, mut out: std.bytes.Bytes) -> Result<u64, str> {
+// Context-aware autoescaping at write time, in every mode: a plain
+// value in an unquoted attribute is attribute-encoded (spaces and
+// "=" cannot inject attributes), and a plain value in a URL
+// attribute passes scheme validation first. Safe markup is safe
+// for HTML *text* only: a macro result or capture that reaches an
+// attribute, URL, script, style, RCDATA, srcdoc, foreign-content,
+// or CDATA position through a loop variable, a macro parameter, an
+// include, or inheritance is re-encoded for that position instead
+// of being written raw, so taint cannot be laundered past the
+// lint by moving the value. Two explicit compositions keep their
+// meaning: a final |raw (explicit == 1, the author asked for raw
+// bytes; the strict lint still rejects it outside text) and a
+// final |attr/|escape/|srcdoc (explicit == 2, already encoded for
+// an attribute).
+fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64, explicit: u64) {
+    if ctx_code == 0 || explicit == 1 {
+        write_value(mut out, v, raw)
+        return
+    }
+    if explicit == 2 && is_safe(v) {
+        write_value(mut out, v, true)
+        return
+    }
+    if ctx_code == 2 || ctx_code == 14 || ctx_code == 15 {
+        out.push_str(attr_encode(display(v)))
+        return
+    }
+    if ctx_code == 11 {
+        out.push_str(attr_encode(safe_url(display(v))))
+        return
+    }
+    if ctx_code == 10 {
+        escape_into(mut out, safe_url(display(v)))
+        return
+    }
+    escape_into(mut out, display(v))
+}
+
+// Explicit-encoding classification of an output expression, from
+// its final filter: 1 = final |raw, 2 = final |attr/|escape/|srcdoc.
+fn expr_explicit(expr: Expr) -> u64 {
+    let codes = expr_filter_codes(expr)
+    let last = last_code(codes)
+    if last == 1 { return 1 }
+    if last == 3 || last == 2 || last == 11 { return 2 }
+    0
+}
+
+fn eval_output(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, expr: Expr, ctx_code: u64, mut out: std.bytes.Bytes) -> Result<u64, str> {
     // Fast path: borrow the value, write it in place.
     match expr {
         .Path(parts) => {
-            if !parts.is_empty() && parts[0] == "loop" {
-                let lv = loop_value(mut env, parts)
+            if !parts.is_empty() && parts[0] == "loop" && parts.len() >= 2 && !env.loops.is_empty() {
+                let lv = loop_value(env, stack, parts)
                 if lv is .Some(v) {
-                    write_value(mut out, v, false)
+                    write_contextual(mut out, v, is_safe(v), ctx_code, expr_explicit(expr))
                     return .Ok(1)
                 }
+                if env.strict { return .Err(undefined_error(parts)) }
+                return .Ok(1)
             }
-            let r = resolve_path(mut env, parts)
-            if r is .Some(v) { write_value(mut out, v, false) }
+            let r = resolve_path_view(ctx, env, stack, parts)
+            if r is .Some(v) {
+                if env.strict {
+                    let composite = match v { .List(_) => true, .Map(_) => true, _ => false }
+                    if composite {
+                        return .Err("cannot output a ${type_name(v)} directly in strict mode; use join or json")
+                    }
+                }
+                write_contextual(mut out, v, is_safe(v), ctx_code, expr_explicit(expr))
+            }
             if r is .None && env.strict {
                 return .Err(undefined_error(parts))
             }
             return .Ok(1)
         },
         .Lit(v) => {
-            write_value(mut out, v, false)
+            write_contextual(mut out, v, is_safe(v), ctx_code, expr_explicit(expr))
             return .Ok(1)
         },
         _ => {},
     }
-    let v_r = eval_expr(e, mut env, expr)
+    let v_r = eval_expr(e, ctx, mut stack, mut env, expr)
     if v_r is .Err(msg) { return .Err(msg.clone()) }
     let v = match v_r { .Ok(x) => x, .Err(_) => Value.Null }
-    write_value(mut out, v, is_safe(v))
+    if env.strict {
+        let composite = match v { .List(_) => true, .Map(_) => true, _ => false }
+        if composite {
+            return .Err("cannot output a ${type_name(v)} directly in strict mode; use join or json")
+        }
+    }
+    write_contextual(mut out, v, is_safe(v), ctx_code, expr_explicit(expr))
     .Ok(1)
 }
 
 // Render the parent version of the block currently being rendered.
-fn render_super(e: Engine, mut env: Env) -> Result<str, str> {
+fn render_super(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env) -> Result<str, str> {
     if env.depth >= 64 { return .Err("template recursion too deep".clone()) }
     if env.supers.is_empty() {
         return .Err("super() called outside a block".clone())
@@ -2491,18 +3428,22 @@ fn render_super(e: Engine, mut env: Env) -> Result<str, str> {
     let saved_macros = env.macros.clone()
     env.supers.push(BlockFrame { name: frame.name.clone(), default_body: frame.default_body.clone(), next_index: next_index, has_super: body_has_super })
     env.depth = env.depth + 1
-    let r = render_nodes(e, body, mut env, mut buf)
+    let r = render_nodes(e, ctx, mut stack, body, mut env, mut buf)
     env.depth = env.depth - 1
-    let _ = try env.supers.pop()
+    env.supers.truncate(env.supers.len() - 1)
     env.macros = saved_macros
     if r is .Err(msg) { return .Err(msg.clone()) }
     .Ok(buf.to_str() ?? "".clone())
 }
 
-fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>) -> Result<str, str> {
+fn render_macro_call(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, name: str, args: Vec<(str, Expr)>) -> Result<str, str> {
+    env.steps = env.steps + 1
+    if env.steps > MAX_RENDER_STEPS {
+        return .Err("template render exceeds ${MAX_RENDER_STEPS} step budget")
+    }
     if name == "super" {
         if !args.is_empty() { return .Err("super() takes no arguments".clone()) }
-        return render_super(e, mut env)
+        return render_super(e, ctx, mut stack, mut env)
     }
     if env.depth >= 64 { return .Err("template recursion too deep".clone()) }
     let def: MacroDefn = match env.macros.get_view(name) {
@@ -2515,7 +3456,7 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
         },
     }
     if def.is_caller {
-        return render_caller(e, mut env, def, args)
+        return render_caller(e, ctx, mut stack, mut env, move def, args)
     }
     // Bind arguments: positional in order, keyword by name, extra
     // positional values collect into varargs and extra keywords into
@@ -2542,22 +3483,28 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
     }
     let macro_locals = Vec.new<(str, Value)>()
     let i: u64 = 0
-    for p in def.params {
+    loop {
+        if i >= def.params.len() { break }
+        let p = def.params[i].clone()
         let value: Value = .Null
         let filled = false
-        for arg in args {
+        let arg_index: u64 = 0
+        loop {
+            if arg_index >= args.len() { break }
+            let arg = args[arg_index].clone()
+            arg_index = arg_index + 1
             if arg.0 == p.0 {
                 if i < positional.len() {
                     return .Err("macro ${name}: argument ${p.0} given twice")
                 }
-                let v = eval_expr(e, mut env, arg.1)
+                let v = eval_expr(e, ctx, mut stack, mut env, arg.1)
                 if v is .Err(msg) { return .Err(msg.clone()) }
                 value = match v { .Ok(x) => x, .Err(_) => Value.Null }
                 filled = true
             }
         }
         if !filled && i < positional.len() {
-            let v = eval_expr(e, mut env, positional[i])
+            let v = eval_expr(e, ctx, mut stack, mut env, positional[i])
             if v is .Err(msg) { return .Err(msg.clone()) }
             value = match v { .Ok(x) => x, .Err(_) => Value.Null }
             filled = true
@@ -2567,11 +3514,24 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
         }
         if !filled && p.2 {
             // Defaults evaluate in the caller's scope, with earlier
-            // parameters already bound so b=a works.
+            // parameters already bound so b=a works. A macro imported
+            // without context is the exception: its defaults see only
+            // earlier parameters, never the caller's context or
+            // locals, so guessing a name cannot leak a secret.
             let saved_locals = env.locals.clone()
-            for bound in macro_locals { env.locals.push(bound.clone()) }
-            let v = eval_expr(e, mut env, p.1)
+            let saved_loop_vars = env.loop_vars.clone()
+            let saved_hidden = env.context_hidden
+            if def.with_context {
+                for bound in macro_locals { env.locals.push(bound.clone()) }
+            } else {
+                env.locals = macro_locals.clone()
+                env.loop_vars = Vec.new<LoopVar>()
+                env.context_hidden = true
+            }
+            let v = eval_expr(e, ctx, mut stack, mut env, p.1)
             env.locals = saved_locals
+            env.loop_vars = saved_loop_vars
+            env.context_hidden = saved_hidden
             if v is .Err(msg) { return .Err(msg.clone()) }
             value = match v { .Ok(x) => x, .Err(_) => Value.Null }
         }
@@ -2582,15 +3542,19 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
     let vi = def.params.len()
     loop {
         if vi >= positional.len() { break }
-        let v = eval_expr(e, mut env, positional[vi])
+        let v = eval_expr(e, ctx, mut stack, mut env, positional[vi])
         if v is .Err(msg) { return .Err(msg.clone()) }
         varargs.push((match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
         vi = vi + 1
     }
     macro_locals.push(("varargs".clone(), .List(varargs)))
     let kwargs = Map.new<str, Value>()
-    for arg in extra_kwargs {
-        let v = eval_expr(e, mut env, arg.1)
+    let kwarg_index: u64 = 0
+    loop {
+        if kwarg_index >= extra_kwargs.len() { break }
+        let arg = extra_kwargs[kwarg_index].clone()
+        kwarg_index = kwarg_index + 1
+        let v = eval_expr(e, ctx, mut stack, mut env, arg.1)
         if v is .Err(msg) { return .Err(msg.clone()) }
         kwargs.insert(arg.0.clone(), (match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
     }
@@ -2601,41 +3565,54 @@ fn render_macro_call(e: Engine, mut env: Env, name: str, args: Vec<(str, Expr)>)
     // the body are already escaped as they render.
     let saved_locals = env.locals.clone()
     let saved_loops = env.loops.clone()
-    let saved_loop_items = env.loop_items.clone()
+    let stack_base = stack.len()
+    let saved_loop_vars = env.loop_vars.clone()
     let saved_supers = env.supers.clone()
-    let saved_context = env.context.clone()
     let saved_macros = env.macros.clone()
     let saved_protected = env.protected.clone()
-    def.home.for_each({ k, v => env.macros.insert(k.clone(), v.clone()) })
+    let saved_hidden = env.context_hidden
+    let home_keys = def.home.keys_view()
+    let home_vals = def.home.values_view()
+    let home_index: u64 = 0
+    loop {
+        if home_index >= home_keys.len() { break }
+        env.macros.insert(home_keys[home_index].clone(), home_vals[home_index].clone())
+        home_index = home_index + 1
+    }
     env.locals = macro_locals
     env.loops = Vec.new<LoopState>()
-    env.loop_items = Vec.new<Vec<Value>>()
+    env.loop_vars = Vec.new<LoopVar>()
     env.supers = Vec.new<BlockFrame>()
     env.protected = Vec.new<str>()
     if !def.with_context {
-        env.context = Map.new<str, Value>()
+        env.context_hidden = true
     }
     env.depth = env.depth + 1
     let buf = std.bytes.Bytes.with_capacity(256)
-    let r = render_nodes(e, def.body, mut env, mut buf)
+    let r = render_nodes(e, ctx, mut stack, def.body, mut env, mut buf)
     env.depth = env.depth - 1
     env.locals = saved_locals
     env.loops = saved_loops
-    env.loop_items = saved_loop_items
+    stack.truncate(stack_base)
+    env.loop_vars = saved_loop_vars
     env.supers = saved_supers
-    env.context = saved_context
     env.macros = saved_macros
     env.protected = saved_protected
+    env.context_hidden = saved_hidden
     if r is .Err(msg) { return .Err(msg.clone()) }
     .Ok(buf.to_str() ?? "".clone())
 }
 
 // Render a call block's body in the scope where the call was written.
-fn render_caller(e: Engine, mut env: Env, def: MacroDefn, args: Vec<(str, Expr)>) -> Result<str, str> {
+fn render_caller(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, move def: MacroDefn, args: Vec<(str, Expr)>) -> Result<str, str> {
     if env.depth >= 64 { return .Err("template recursion too deep".clone()) }
     let positional = Vec.new<Value>()
-    for arg in args {
-        let v = eval_expr(e, mut env, arg.1)
+    let arg_index: u64 = 0
+    loop {
+        if arg_index >= args.len() { break }
+        let arg = args[arg_index].clone()
+        arg_index = arg_index + 1
+        let v = eval_expr(e, ctx, mut stack, mut env, arg.1)
         if v is .Err(msg) { return .Err(msg.clone()) }
         positional.push((match v { .Ok(x) => x, .Err(_) => Value.Null }).clone())
     }
@@ -2644,10 +3621,28 @@ fn render_caller(e: Engine, mut env: Env, def: MacroDefn, args: Vec<(str, Expr)>
     }
     let saved_locals = env.locals.clone()
     let saved_loops = env.loops.clone()
-    let saved_loop_items = env.loop_items.clone()
+    let stack_base = stack.len()
+    let saved_loop_vars = env.loop_vars.clone()
     let saved_supers = env.supers.clone()
-    let saved_context = env.context.clone()
-    env.locals = def.caller_locals.clone()
+    let saved_macros = env.macros.clone()
+    env.macros = def.caller_macros.clone()
+    // The captured context becomes the bottom locals, below the
+    // captured locals and parameters, and the body renders with
+    // the real context hidden: resolution order is unchanged, and
+    // borrowed loop items never point into a captured map.
+    env.locals = Vec.new<(str, Value)>()
+    let context_keys = def.caller_context.keys_view()
+    let context_vals = def.caller_context.values_view()
+    let context_index: u64 = 0
+    loop {
+        if context_index >= context_keys.len() { break }
+        env.locals.push((context_keys[context_index].clone(), context_vals[context_index].clone()))
+        context_index = context_index + 1
+    }
+    let locals_offset = env.locals.len()
+    for local in def.caller_locals {
+        env.locals.push(local.clone())
+    }
     let i: u64 = 0
     for param in def.caller_params {
         let value = if i < positional.len() { positional[i].clone() } else { Value.Null }
@@ -2655,18 +3650,32 @@ fn render_caller(e: Engine, mut env: Env, def: MacroDefn, args: Vec<(str, Expr)>
         i = i + 1
     }
     env.loops = def.caller_loops.clone()
-    env.loop_items = def.caller_loop_items.clone()
+    for xs in def.caller_loop_items {
+        stack.push(.Owned(xs.clone()))
+    }
+    env.loop_vars = Vec.new<LoopVar>()
+    for binding in def.caller_loop_vars {
+        env.loop_vars.push(LoopVar {
+            name: binding.name.clone(),
+            items_index: binding.items_index + stack_base,
+            item_index: binding.item_index,
+            locals_base: binding.locals_base + locals_offset,
+        })
+    }
     env.supers = def.caller_supers.clone()
-    env.context = def.caller_context.clone()
+    let saved_hidden = env.context_hidden
+    env.context_hidden = true
     env.depth = env.depth + 1
     let buf = std.bytes.Bytes.with_capacity(256)
-    let r = render_nodes(e, def.body, mut env, mut buf)
+    let r = render_nodes(e, ctx, mut stack, def.body, mut env, mut buf)
+    stack.truncate(stack_base)
     env.depth = env.depth - 1
     env.locals = saved_locals
     env.loops = saved_loops
-    env.loop_items = saved_loop_items
+    env.loop_vars = saved_loop_vars
     env.supers = saved_supers
-    env.context = saved_context
+    env.macros = saved_macros
+    env.context_hidden = saved_hidden
     if r is .Err(msg) { return .Err(msg.clone()) }
     .Ok(buf.to_str() ?? "".clone())
 }
@@ -2736,63 +3745,6 @@ fn tag_word(inner: str) -> (str, str) {
     (inner[0..i].clone(), inner[i..inner.len()].trim())
 }
 
-// Block overrides of a child template as raw bodies, plus an error
-// string (duplicate block names are an error, as in Jinja).
-fn extract_blocks(src: str) -> (Map<str, str>, str) {
-    let blocks = Map.new<str, str>()
-    let pos: u64 = 0
-    loop {
-        let tag = find_opt(src, "{%", pos)
-        if tag is .None { break }
-        let t = tag ?? src.len()
-        let close = find_tag_close(src, t + 2, "%}") ?? src.len()
-        let parsed = tag_inner(src[t + 2..close])
-        let inner = parsed.0
-        if inner.starts_with("block ") {
-            let name = tag_word(inner[6..inner.len()].trim()).0
-            let body_start = if parsed.2 { skip_ws(src, close + 2) } else { close + 2 }
-            // find matching endblock, honoring nested blocks
-            let depth: u64 = 1
-            let scan = body_start
-            let body_end = src.len()
-            let after = src.len()
-            loop {
-                let nt = find_opt(src, "{%", scan)
-                if nt is .None { break }
-                let n = nt ?? src.len()
-                let nc = find_tag_close(src, n + 2, "%}") ?? src.len()
-                let np = tag_inner(src[n + 2..nc])
-                if np.0.starts_with("block ") {
-                    depth = depth + 1
-                } else if np.0 == "endblock" || np.0.starts_with("endblock ") {
-                    let end_name = tag_word(np.0[8..np.0.len()].trim()).0
-                    if depth == 1 && !end_name.is_empty() && end_name != name {
-                        return (blocks, "endblock name ${end_name} does not match block ${name}")
-                    }
-                    depth = depth - 1
-                    if depth == 0 {
-                        body_end = if np.1 { trim_ws_back(src, n) } else { n }
-                        after = nc + 2
-                        break
-                    }
-                }
-                scan = nc + 2
-            }
-            if depth == 0 {
-                if blocks.contains(name) {
-                    return (blocks, "duplicate block name: ${name}")
-                }
-                blocks.insert(name.clone(), src[body_start..body_end].clone())
-                pos = after
-                continue
-            }
-            return (blocks, "unclosed block tag: ${name}")
-        }
-        pos = close + 2
-    }
-    (blocks, "".clone())
-}
-
 fn collect_macros(nodes: Vec<Node>) -> Map<str, MacroDefn> {
     let macros = Map.new<str, MacroDefn>()
     for node in nodes {
@@ -2835,6 +3787,1180 @@ fn skip_leading_comments(src: str) -> u64 {
     pos
 }
 
+// ---------- HTML context state machine + strict lint ----------
+//
+// At compile time every output node is annotated with the HTML
+// context it lexically sits in (codes below), by feeding the
+// template's literal text through a small HTML tokenizer state
+// machine. The annotation drives context-aware autoescaping at
+// render time (unquoted attributes and URL attributes), and the
+// first strict-lint violation is recorded on the compiled template
+// for engines whose lint policy enforces it.
+//
+// Context codes: 0 text, 1 quoted attribute, 2 unquoted attribute,
+// 3 script element, 4 style element, 5 RCDATA (title/textarea) or
+// other rawtext (xmp/iframe/noembed/noframes/noscript), 6 comment/
+// plaintext, 7 tag-name position, 8 attribute-name position,
+// 9 event-handler attribute (quoted), 10 URL attribute (quoted),
+// 11 URL attribute (unquoted), 12 style attribute (quoted),
+// 13 srcdoc attribute, 14 event-handler (unquoted), 15 style
+// attribute (unquoted), 16 foreign-content text (inside svg/math
+// but outside an HTML integration point), 17 CDATA section,
+// 18 incomplete CDATA opener, 19 ambiguous (too many possible
+// states after control flow; dynamic output is rejected).
+//
+// Control flow is a may-analysis, not a single threaded scan: an
+// if/elif/else merges the end state of every branch (plus the
+// fall-through state when there is no else), and a for body is
+// linted from the entry state and again from the merged
+// entry-or-after-one-iteration state, so a context opened by one
+// branch or one iteration cannot hide behind another. The merged
+// state keeps every distinct possibility (capped; past the cap the
+// position is ambiguous and dynamic output there is rejected).
+// Macro/set-block/filter-block/call-block bodies are linted as
+// fresh text fragments and their call site must be a text
+// position; block bodies are linted in place in the parent and as
+// fragments in the child, and a block slot inside a tag/attribute
+// is rejected. Foreign content (svg/math) is tracked with an
+// element stack: HTML integration points (foreignObject, desc,
+// MathML text integration points) return to HTML rules, breakout
+// start tags (img, div, p, ...) pop foreign content the way the
+// HTML parser does, self-closing syntax is honoured there, CDATA
+// sections are recognised, and safe-markup producers may not emit
+// into foreign text, where an HTML breakout tag in the markup
+// would mutate the tree (mutation XSS).
+
+struct HtmlState {
+    mode: u64
+    tag: str
+    attr: str
+    quote: u8
+    // Literal prefix of the current attribute value before the
+    // first output node (capped), for proven URL components.
+    value_prefix: str
+    value_outputs: u64
+    raw_tag: str
+    aux: u64
+    // Relevant open elements: svg/math and HTML integration points.
+    stack: Vec<str>
+    // Other possible states at this point after control flow.
+    alts: Vec<HtmlState>
+    // Script escape state: 0 normal, 1 escaped (saw <!--),
+    // 2 double-escaped (saw <script inside the escaped region).
+    sub: u64
+    open_prog: u64
+    aux2: u64
+    slash: u64
+    end_tag: u64
+}
+
+fn html_fresh() -> HtmlState {
+    HtmlState {
+        mode: 0, tag: "".clone(), attr: "".clone(), quote: 0,
+        value_prefix: "".clone(), value_outputs: 0, raw_tag: "".clone(),
+        aux: 0, stack: Vec.new<str>(), alts: Vec.new<HtmlState>(),
+        sub: 0, open_prog: 0, aux2: 0, slash: 0, end_tag: 0,
+    }
+}
+
+fn byte_str(b: u8) -> str {
+    if b < 32 || b == 127 || b >= 128 { return " ".clone() }
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    buf.to_str() ?? " ".clone()
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_alpha_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_integration_tag(tag: str) -> bool {
+    tag == "foreignobject" || tag == "desc" || tag == "mtext" ||
+        tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms"
+}
+
+fn is_breakout_tag(tag: str) -> bool {
+    tag == "b" || tag == "big" || tag == "blockquote" || tag == "body" ||
+        tag == "br" || tag == "center" || tag == "code" || tag == "dd" ||
+        tag == "div" || tag == "dl" || tag == "dt" || tag == "em" ||
+        tag == "embed" || tag == "h1" || tag == "h2" || tag == "h3" ||
+        tag == "h4" || tag == "h5" || tag == "h6" || tag == "head" ||
+        tag == "hr" || tag == "i" || tag == "img" || tag == "li" ||
+        tag == "listing" || tag == "menu" || tag == "meta" ||
+        tag == "nobr" || tag == "ol" || tag == "p" || tag == "pre" ||
+        tag == "ruby" || tag == "s" || tag == "small" || tag == "span" ||
+        tag == "strong" || tag == "strike" || tag == "sub" ||
+        tag == "sup" || tag == "table" || tag == "tt" || tag == "u" ||
+        tag == "ul" || tag == "var" || tag == "font"
+}
+
+fn foreign_active(st: HtmlState) -> bool {
+    if st.stack.is_empty() { return false }
+    let top = st.stack[st.stack.len() - 1]
+    top == "svg" || top == "math"
+}
+
+fn pop_stack_to(mut st: HtmlState, tag: str) {
+    let i = st.stack.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if st.stack[i] == tag {
+            loop {
+                if st.stack.len() <= i { break }
+                let _ = try st.stack.pop()
+            }
+            break
+        }
+    }
+}
+
+// Advance a literal-sequence matcher by one byte. Overlap handling
+// is deliberately simple; a missed opener only ever makes the
+// scanner more conservative for script escape tracking.
+fn match_prog(prog: u64, pat: str, b: u8) -> u64 {
+    if prog < pat.len() && b == pat.byte(prog) { return prog + 1 }
+    if b == pat.byte(0) { return 1 }
+    0
+}
+
+// After a start tag's ">": script/style are rawtext, title and
+// textarea are RCDATA, xmp/iframe/noembed/noframes/noscript are
+// rawtext whose content must not receive safe markup (noscript is
+// rawtext with scripting enabled and parsed markup without it, so
+// neither reading may receive a producer), plaintext swallows the
+// rest, anything else returns to text. Self-closing syntax is
+// ignored in HTML content and honoured in foreign content.
+fn html_after_open(input: HtmlState) -> HtmlState {
+    let st = input.clone()
+    let was_foreign = foreign_active(st)
+    let self_closed = st.slash == 1
+    st.slash = 0
+    st.end_tag = 0
+    if st.tag == "svg" || st.tag == "math" {
+        if !self_closed { st.stack.push(st.tag.clone()) }
+        st.mode = 0
+    } else if is_integration_tag(st.tag) && was_foreign {
+        if !self_closed { st.stack.push(st.tag.clone()) }
+        st.mode = 0
+    } else if was_foreign && is_breakout_tag(st.tag) {
+        st.stack = Vec.new<str>()
+        st.mode = 0
+    } else if st.tag == "script" || st.tag == "style" {
+        if self_closed && was_foreign {
+            st.mode = 0
+        } else {
+            st.mode = 9
+            st.raw_tag = st.tag.clone()
+            st.aux = 0
+            st.sub = 0
+            st.open_prog = 0
+            st.aux2 = 0
+        }
+    } else if st.tag == "title" || st.tag == "textarea" {
+        if self_closed && was_foreign {
+            st.mode = 0
+        } else {
+            if st.tag == "title" && was_foreign && !self_closed {
+                st.stack.push(st.tag.clone())
+            }
+            st.mode = 10
+            st.raw_tag = st.tag.clone()
+            st.aux = 0
+        }
+    } else if st.tag == "xmp" || st.tag == "iframe" ||
+        st.tag == "noembed" || st.tag == "noframes" || st.tag == "noscript" {
+        if self_closed && was_foreign {
+            st.mode = 0
+        } else {
+            st.mode = 9
+            st.raw_tag = st.tag.clone()
+            st.aux = 0
+            st.sub = 0
+            st.open_prog = 0
+            st.aux2 = 0
+        }
+    } else if st.tag == "plaintext" {
+        st.mode = 19
+    } else {
+        st.mode = 0
+    }
+    st.attr = "".clone()
+    st
+}
+
+fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
+    let st = input.clone()
+    st.alts = Vec.new<HtmlState>()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        let advance = true
+        if st.mode == 0 {
+            if b == 60 { st.mode = 1 }
+        } else if st.mode == 1 {
+            if is_alpha_byte(b) {
+                st.mode = 2
+                st.tag = "".clone()
+                st.tag.push(byte_str(lower_byte(b)))
+                st.slash = 0
+            } else if b == 47 {
+                st.mode = 13
+            } else if b == 33 {
+                st.mode = 14
+            } else if b == 63 {
+                st.mode = 12
+                st.end_tag = 0
+            } else {
+                st.mode = 0
+                advance = false
+            }
+        } else if st.mode == 13 {
+            if is_alpha_byte(b) {
+                st.mode = 18
+                st.tag = "".clone()
+                st.tag.push(byte_str(lower_byte(b)))
+            } else if b == 62 {
+                st.mode = 0
+            } else {
+                st.mode = 12
+                st.end_tag = 0
+            }
+        } else if st.mode == 18 {
+            if b == 62 {
+                pop_stack_to(mut st, st.tag.clone())
+                st.mode = 0
+                st.tag = "".clone()
+            } else if is_ws(b) || b == 47 {
+                st.mode = 12
+                st.end_tag = 1
+            } else {
+                st.tag.push(byte_str(lower_byte(b)))
+            }
+        } else if st.mode == 14 {
+            if b == 45 { st.mode = 15 }
+            else if b == 91 && foreign_active(st) { st.mode = 24; st.open_prog = 1 }
+            else { st.mode = 12; st.end_tag = 0 }
+        } else if st.mode == 15 {
+            if b == 45 { st.mode = 11; st.aux = 0; st.open_prog = 0 }
+            else { st.mode = 12; st.end_tag = 0 }
+        } else if st.mode == 11 {
+            // HTML comment. Abrupt closings <!--> and <!---> and
+            // the --!> form close it too.
+            if b == 62 && (st.aux >= 2 || st.open_prog == 0 ||
+                (st.open_prog == 1 && st.aux == 1)) {
+                st.mode = 0
+                st.aux = 0
+            } else if b == 33 && st.aux >= 2 {
+                st.mode = 25
+            } else if b == 45 {
+                if st.aux < 2 { st.aux = st.aux + 1 }
+            } else {
+                st.aux = 0
+            }
+            if st.open_prog < 2 { st.open_prog = st.open_prog + 1 }
+        } else if st.mode == 25 {
+            if b == 62 {
+                st.mode = 0
+                st.aux = 0
+            } else {
+                st.mode = 11
+                st.aux = 0
+                advance = false
+            }
+        } else if st.mode == 12 {
+            if b == 62 {
+                if st.end_tag == 1 { pop_stack_to(mut st, st.tag.clone()) }
+                st.mode = 0
+                st.end_tag = 0
+                st.tag = "".clone()
+            }
+        } else if st.mode == 19 {
+            // plaintext: nothing is markup any more
+        } else if st.mode == 20 {
+            // ambiguous: literal text cannot resynchronise a set of
+            // states we refused to track
+        } else if st.mode == 24 {
+            // Matching "[CDATA[" after "<!" in foreign content.
+            let pat = "[CDATA["
+            if st.open_prog < pat.len() && b == pat.byte(st.open_prog) {
+                st.open_prog = st.open_prog + 1
+                if st.open_prog >= pat.len() {
+                    st.mode = 22
+                    st.aux = 0
+                    st.open_prog = 0
+                }
+            } else {
+                st.mode = 12
+                st.end_tag = 0
+                advance = false
+            }
+        } else if st.mode == 22 {
+            let pat = "]]>"
+            st.aux = match_prog(st.aux, pat, b)
+            if st.aux >= pat.len() {
+                st.mode = 0
+                st.aux = 0
+            }
+        } else if st.mode == 2 {
+            if is_ws(b) {
+                st.mode = 3
+                st.slash = 0
+            } else if b == 47 {
+                st.mode = 3
+                st.slash = 1
+            } else if b == 62 {
+                st = html_after_open(st)
+            } else {
+                st.tag.push(byte_str(lower_byte(b)))
+            }
+        } else if st.mode == 3 {
+            if is_ws(b) {
+                // between attributes; a slash before whitespace is
+                // not self-closing syntax
+                st.slash = 0
+            } else if b == 47 {
+                st.slash = 1
+            } else if b == 62 {
+                st = html_after_open(st)
+            } else {
+                st.mode = 4
+                st.slash = 0
+                st.attr = "".clone()
+                st.attr.push(byte_str(lower_byte(b)))
+            }
+        } else if st.mode == 4 {
+            if is_ws(b) {
+                st.mode = 5
+            } else if b == 61 {
+                st.mode = 6
+            } else if b == 47 {
+                st.mode = 3
+                st.slash = 1
+            } else if b == 62 {
+                st = html_after_open(st)
+            } else {
+                st.attr.push(byte_str(lower_byte(b)))
+            }
+        } else if st.mode == 5 {
+            if is_ws(b) {
+                // still after the attribute name
+            } else if b == 61 {
+                st.mode = 6
+            } else if b == 47 {
+                st.mode = 3
+                st.slash = 1
+            } else if b == 62 {
+                st = html_after_open(st)
+            } else {
+                st.mode = 4
+                st.attr = "".clone()
+                st.attr.push(byte_str(lower_byte(b)))
+            }
+        } else if st.mode == 6 {
+            if is_ws(b) {
+                // before the value
+            } else if b == 34 || b == 39 {
+                st.mode = 7
+                st.quote = b
+                st.value_prefix = "".clone()
+                st.value_outputs = 0
+            } else if b == 62 {
+                st = html_after_open(st)
+            } else {
+                st.mode = 8
+                st.value_prefix = "".clone()
+                st.value_outputs = 0
+                if st.value_prefix.len() < 64 && b < 128 { st.value_prefix.push(byte_str(b)) }
+            }
+        } else if st.mode == 7 {
+            if b == st.quote {
+                st.mode = 3
+                st.attr = "".clone()
+                st.slash = 0
+            } else if st.value_outputs == 0 && st.value_prefix.len() < 64 && b < 128 {
+                st.value_prefix.push(byte_str(b))
+            }
+        } else if st.mode == 8 {
+            if is_ws(b) {
+                st.mode = 3
+                st.attr = "".clone()
+                st.slash = 0
+            } else if b == 62 {
+                st = html_after_open(st)
+            } else if st.value_outputs == 0 && st.value_prefix.len() < 64 && b < 128 {
+                st.value_prefix.push(byte_str(b))
+            }
+        } else if st.mode == 21 {
+            // Saw "</rawtag"; only whitespace, "/" or ">" make it
+            // an end tag. "</scriptx>" is script data, not a close.
+            if is_ws(b) || b == 47 || b == 62 {
+                if st.raw_tag == "script" && st.sub == 2 {
+                    // Double-escape end: back to escaped script data.
+                    st.sub = 1
+                    st.mode = 9
+                    st.aux = 0
+                    st.open_prog = 0
+                    st.aux2 = 0
+                } else if b == 62 {
+                    pop_stack_to(mut st, st.raw_tag.clone())
+                    st.mode = 0
+                    st.raw_tag = "".clone()
+                    st.sub = 0
+                } else {
+                    st.tag = st.raw_tag.clone()
+                    st.raw_tag = "".clone()
+                    st.mode = 12
+                    st.end_tag = 1
+                    st.sub = 0
+                }
+            } else {
+                st.mode = if st.raw_tag == "title" || st.raw_tag == "textarea" { 10 } else { 9 }
+                st.aux = 0
+                advance = false
+            }
+        } else if st.mode == 9 || st.mode == 10 {
+            // Rawtext/RCDATA: only the matching close tag ends it.
+            let target = "</${st.raw_tag}"
+            if st.aux < target.len() && lower_byte(b) == target.byte(st.aux) {
+                st.aux = st.aux + 1
+                if st.aux >= target.len() {
+                    st.mode = 21
+                    st.aux = 0
+                }
+            } else if b == 60 {
+                st.aux = 1
+            } else {
+                st.aux = 0
+            }
+            if st.mode == 9 && st.raw_tag == "script" {
+                if st.sub == 0 {
+                    st.open_prog = match_prog(st.open_prog, "<!--", b)
+                    if st.open_prog >= 4 {
+                        st.sub = 1
+                        st.open_prog = 0
+                        st.aux2 = 0
+                    }
+                } else if st.sub == 1 {
+                    if st.open_prog >= 7 {
+                        // Saw "<script"; a delimiter makes it a
+                        // double-escape opener.
+                        if is_ws(b) || b == 47 || b == 62 {
+                            st.sub = 2
+                        }
+                        st.open_prog = 0
+                        st.aux2 = 0
+                    } else {
+                        st.open_prog = match_prog(st.open_prog, "<script", b)
+                        st.aux2 = match_prog(st.aux2, "-->", b)
+                        if st.aux2 >= 3 && st.open_prog < 7 {
+                            st.sub = 0
+                            st.open_prog = 0
+                            st.aux2 = 0
+                        }
+                    }
+                }
+            }
+        }
+        if advance { i = i + 1 }
+    }
+    st
+}
+
+fn states_of(st: HtmlState) -> Vec<HtmlState> {
+    let out = Vec.new<HtmlState>()
+    let main = st.clone()
+    main.alts = Vec.new<HtmlState>()
+    out.push(main)
+    for alt in st.alts {
+        let one = alt.clone()
+        one.alts = Vec.new<HtmlState>()
+        out.push(one)
+    }
+    out
+}
+
+fn state_key(st: HtmlState) -> str {
+    let stack_key = std.text.join(st.stack, ",")
+    "${st.mode}|${st.tag}|${st.attr}|${st.quote}|${st.value_prefix}|${st.value_outputs}|${st.raw_tag}|${st.aux}|${stack_key}|${st.sub}|${st.open_prog}|${st.aux2}|${st.slash}|${st.end_tag}"
+}
+
+// Merge possible states after control flow. Past the cap the
+// position is ambiguous rather than silently dropping a branch.
+fn merge_states(states: Vec<HtmlState>) -> HtmlState {
+    let flat = Vec.new<HtmlState>()
+    for st in states {
+        for one in states_of(st) {
+            let key = state_key(one)
+            let seen = false
+            for existing in flat {
+                if state_key(existing) == key { seen = true }
+            }
+            if !seen { flat.push(one.clone()) }
+        }
+    }
+    if flat.is_empty() { return html_fresh() }
+    if flat.len() > 8 {
+        let bad = html_fresh()
+        bad.mode = 20
+        return bad
+    }
+    let merged = flat[0].clone()
+    merged.alts = Vec.new<HtmlState>()
+    let i: u64 = 1
+    loop {
+        if i >= flat.len() { break }
+        merged.alts.push(flat[i].clone())
+        i = i + 1
+    }
+    merged
+}
+
+fn html_feed(input: HtmlState, text: str) -> HtmlState {
+    if input.alts.is_empty() { return html_feed_single(input, text) }
+    let fed = Vec.new<HtmlState>()
+    for one in states_of(input) {
+        fed.push(html_feed_single(one, text))
+    }
+    merge_states(fed)
+}
+
+// Record that an output node landed in the current attribute value.
+fn html_after_output(input: HtmlState) -> HtmlState {
+    let updated = Vec.new<HtmlState>()
+    for one in states_of(input) {
+        let st = one.clone()
+        if st.mode == 6 || st.mode == 7 || st.mode == 8 {
+            st.value_outputs = st.value_outputs + 1
+            if st.mode == 6 { st.mode = 8 }
+        }
+        updated.push(st)
+    }
+    merge_states(updated)
+}
+
+fn is_url_attr(attr: str) -> bool {
+    attr == "href" || attr == "src" || attr == "action" ||
+        attr == "formaction" || attr == "cite" || attr == "poster" ||
+        attr == "data" || attr == "background" || attr == "longdesc" ||
+        attr == "manifest" || attr == "ping" || attr == "xlink:href" ||
+        attr == "code" || attr == "codebase" || attr == "dynsrc" ||
+        attr == "lowsrc" || attr == "usemap" || attr == "profile" ||
+        attr == "xmlns:xlink" || attr == "archive" ||
+        attr == "classid" || attr == "icon" || attr == "srcset" ||
+        attr == "imagesrcset"
+}
+
+// SMIL animation can retarget an href at runtime, so the animated
+// value attributes of animate/set elements are URL positions.
+fn is_smil_url_attr(tag: str, attr: str) -> bool {
+    let smil = tag == "animate" || tag == "set" ||
+        tag == "animatemotion" || tag == "animatecolor" ||
+        tag == "animatetransform"
+    smil && (attr == "values" || attr == "to" || attr == "from" || attr == "by")
+}
+
+fn is_event_attr(attr: str) -> bool {
+    attr.len() > 2 && attr.starts_with("on")
+}
+
+// (context code, human-readable position) for one possible state.
+fn html_context_one(st: HtmlState) -> (u64, str) {
+    if st.mode == 0 {
+        if foreign_active(st) {
+            return (16, "foreign content <${st.stack[st.stack.len() - 1]}>".clone())
+        }
+        return (0, "html text".clone())
+    }
+    if st.mode == 9 || st.mode == 21 {
+        if st.raw_tag == "script" { return (3, "script element".clone()) }
+        if st.raw_tag == "style" { return (4, "style element".clone()) }
+        if st.raw_tag == "title" || st.raw_tag == "textarea" {
+            return (5, "rcdata <${st.raw_tag}>".clone())
+        }
+        return (5, "rawtext <${st.raw_tag}>".clone())
+    }
+    if st.mode == 10 { return (5, "rcdata <${st.raw_tag}>".clone()) }
+    if st.mode == 11 || st.mode == 25 || st.mode == 19 { return (6, "html comment".clone()) }
+    if st.mode == 22 { return (17, "cdata section".clone()) }
+    if st.mode == 24 { return (18, "incomplete cdata opener".clone()) }
+    if st.mode == 20 { return (19, "ambiguous html position after control flow".clone()) }
+    if st.mode == 3 || st.mode == 4 || st.mode == 5 {
+        return (8, "attribute name position in <${st.tag}>".clone())
+    }
+    if st.mode == 6 || st.mode == 8 {
+        if is_event_attr(st.attr) { return (14, "event-handler attribute ${st.attr}".clone()) }
+        if st.attr == "srcdoc" { return (13, "srcdoc attribute".clone()) }
+        if is_url_attr(st.attr) || is_smil_url_attr(st.tag, st.attr) {
+            return (11, "unquoted url attribute ${st.attr}".clone())
+        }
+        if st.attr == "style" { return (15, "unquoted style attribute".clone()) }
+        return (2, "unquoted attribute ${st.attr}".clone())
+    }
+    if st.mode == 7 {
+        if is_event_attr(st.attr) { return (9, "event-handler attribute ${st.attr}".clone()) }
+        if st.attr == "srcdoc" { return (13, "srcdoc attribute".clone()) }
+        if is_url_attr(st.attr) || is_smil_url_attr(st.tag, st.attr) {
+            return (10, "url attribute ${st.attr}".clone())
+        }
+        if st.attr == "style" { return (12, "style attribute".clone()) }
+        return (1, "quoted attribute ${st.attr}".clone())
+    }
+    (7, "tag name position".clone())
+}
+
+fn context_rank(code: u64) -> u64 {
+    if code == 19 { return 100 }
+    if code == 9 || code == 14 { return 95 }
+    if code == 7 || code == 8 { return 90 }
+    if code == 18 { return 88 }
+    if code == 6 { return 85 }
+    if code == 3 { return 80 }
+    if code == 13 { return 75 }
+    if code == 4 || code == 12 || code == 15 { return 70 }
+    if code == 11 { return 65 }
+    if code == 10 { return 60 }
+    if code == 2 { return 55 }
+    if code == 5 || code == 17 { return 50 }
+    if code == 16 { return 45 }
+    if code == 1 { return 40 }
+    0
+}
+
+// Worst possible context at this point, for output annotation.
+fn html_context(st: HtmlState) -> (u64, str) {
+    let worst = html_context_one(st)
+    for alt in st.alts {
+        let candidate = html_context_one(alt)
+        if context_rank(candidate.0) > context_rank(worst.0) {
+            worst = candidate
+        }
+    }
+    worst
+}
+
+fn filter_code(f: Filter) -> u64 {
+    match f {
+        .Raw => 1, .Escape => 2, .Attr => 3, .Url => 4, .UrlEncode => 5,
+        .Json => 6, .Js => 7, .Css => 8, .CssIdent => 9, .CssUrl => 10,
+        .Srcdoc => 11, .Slugify => 12, .Length => 13, .IntConv => 14,
+        .FloatConv => 15, .Abs => 16, .Number(_) => 17, .Join(_) => 18,
+        _ => 0,
+    }
+}
+
+fn expr_filter_codes(expr: Expr) -> Vec<u64> {
+    let codes = Vec.new<u64>()
+    if expr is .Filtered(_, filters) {
+        for f in filters { codes.push(filter_code(f)) }
+    }
+    codes
+}
+
+fn codes_contain(codes: Vec<u64>, code: u64) -> bool {
+    for c in codes { if c == code { return true } }
+    false
+}
+
+fn last_code(codes: Vec<u64>) -> u64 {
+    if codes.is_empty() { 0 } else { codes[codes.len() - 1] }
+}
+
+fn is_numeric_code(code: u64) -> bool {
+    code == 13 || code == 14 || code == 15 || code == 16 || code == 17
+}
+
+fn expr_contains_call(expr: Expr) -> bool {
+    match expr {
+        .Call(_, _) => true,
+        .Filtered(inner, _) => expr_contains_call(inner[0].clone()),
+        .Not(xs) => any_call(xs),
+        .And(xs) => any_call(xs),
+        .Or(xs) => any_call(xs),
+        .Cmp(_, xs) => any_call(xs),
+        .Bin(_, xs) => any_call(xs),
+        .Defined(xs, _) => any_call(xs),
+        .ListLit(xs) => any_call(xs),
+        _ => false,
+    }
+}
+
+fn any_call(xs: Vec<Expr>) -> bool {
+    for x in xs { if expr_contains_call(x) { return true } }
+    false
+}
+
+fn expr_literal_text(expr: Expr) -> Option<str> {
+    match expr {
+        .Lit(v) => match v {
+            .Text(s) => .Some(s.clone()),
+            .Safe(s) => .Some(s.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn valid_name_literal(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    if !is_alpha_byte(first) && first != 95 && first != 58 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let ok = is_alpha_byte(b) || (b >= 48 && b <= 57) ||
+            b == 95 || b == 58 || b == 45 || b == 46
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// A URL component position is proven when the literal value prefix
+// already fixes the scheme/path, so data cannot become the scheme
+// or a protocol-relative host.
+fn proven_url_component(st: HtmlState) -> bool {
+    let p = st.value_prefix.clone()
+    if p.is_empty() || st.value_outputs > 0 { return false }
+    // An entity in the literal prefix is decoded by the HTML
+    // parser before URL parsing, so "javascript&#58;",
+    // "java&#9;script:" and "&#47;&#47;host" are a scheme and a
+    // protocol-relative host wearing a component costume. A
+    // backslash, whitespace, or quote in the prefix is likewise
+    // not a proven component boundary.
+    let i: u64 = 0
+    loop {
+        if i >= p.len() { break }
+        let b = p.byte(i)
+        if b == 38 || b == 92 || b <= 32 || b == 127 || b == 34 ||
+            b == 39 || b == 60 || b == 62 || b == 96 {
+            return false
+        }
+        i = i + 1
+    }
+    if p.starts_with("//") { return false }
+    // First path/query/fragment delimiter and first scheme colon.
+    let colon: u64 = p.len()
+    let delim: u64 = p.len()
+    let j: u64 = 0
+    loop {
+        if j >= p.len() { break }
+        let b = p.byte(j)
+        if b == 58 && colon == p.len() { colon = j }
+        if (b == 47 || b == 63 || b == 35) && delim == p.len() { delim = j }
+        j = j + 1
+    }
+    if colon < delim {
+        // A scheme is already fixed by the literal. The data is a
+        // component only after an authority and a delimiter
+        // ("https://host/"), or in a mailto query
+        // ("mailto:a@example.com?subject="). "javascript:",
+        // "data:text/html," and "https://" (data would be the
+        // host) are not proven.
+        let rest = p[colon + 1..p.len()]
+        if rest.starts_with("//") {
+            let k: u64 = 2
+            loop {
+                if k >= rest.len() { break }
+                let b = rest.byte(k)
+                if b == 47 || b == 63 || b == 35 {
+                    return k > 2
+                }
+                k = k + 1
+            }
+            return false
+        }
+        let scheme = case_map(p[0..colon].clone(), false)
+        if scheme == "mailto" && (rest.contains("?") || rest.contains("#")) {
+            return true
+        }
+        return false
+    }
+    // No scheme: a literal path/query/fragment delimiter fixes the
+    // component. A bare relative segment ("foo") is not proven.
+    delim < p.len()
+}
+
+fn unsafe_context_error(position: str, detail: str) -> str {
+    "UnsafeContext[${position}]: ${detail}"
+}
+
+// Strict-lint decision for one output node in one possible state.
+// Returns "" when the output is allowed in this context.
+fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
+    let classified = html_context_one(st)
+    let code = classified.0
+    let position = classified.1
+    if code == 0 { return "".clone() }
+    let literal = expr_literal_text(expr)
+    if literal is .Some(text) {
+        if (code == 7 || code == 8) && !valid_name_literal(text) {
+            return unsafe_context_error(position, "literal is not a valid name; use literal allowlist branches")
+        }
+        return "".clone()
+    }
+    if expr is .Lit(_) { return "".clone() }
+    let codes = expr_filter_codes(expr)
+    let last = last_code(codes)
+    let has_raw = codes_contain(codes, 1)
+    let is_call = expr_contains_call(expr)
+    let is_safe_name = false
+    if expr is .Path(parts) && parts.len() == 1 && safe_names.contains(parts[0]) {
+        is_safe_name = true
+    }
+    let safe_producer = is_call || is_safe_name
+    if code == 7 || code == 8 {
+        return unsafe_context_error(position, "dynamic output cannot be escaped into a name position; use literal allowlist branches or data-* attributes with |attr")
+    }
+    if code == 6 {
+        return unsafe_context_error(position, "dynamic output inside an html comment can close it; move the value into markup")
+    }
+    if code == 9 || code == 14 {
+        return unsafe_context_error(position, "dynamic output in an event handler has no safe encoding; pass data via data-* attributes and bind the handler from a static script")
+    }
+    if code == 3 {
+        let json_raw = codes.len() >= 2 && last == 1 &&
+            (codes[codes.len() - 2] == 6 || codes[codes.len() - 2] == 7)
+        if json_raw || is_numeric_code(last) { return "".clone() }
+        return unsafe_context_error(position, "only |json|raw, |js|raw, or a numeric filter may output into a script element")
+    }
+    if code == 4 {
+        let css_final = last == 8 || last == 9 || last == 10
+        let css_raw = codes.len() >= 2 && last == 1 &&
+            (codes[codes.len() - 2] == 8 || codes[codes.len() - 2] == 9 || codes[codes.len() - 2] == 10)
+        if css_final || css_raw || is_numeric_code(last) { return "".clone() }
+        return unsafe_context_error(position, "only |css, |cssident, |cssurl, or a numeric filter may output into a style element")
+    }
+    if code == 5 || code == 17 {
+        if has_raw || safe_producer {
+            return unsafe_context_error(position, "safe markup can close this element or section; output plain values or |escape here")
+        }
+        return "".clone()
+    }
+    if code == 16 {
+        if has_raw || safe_producer {
+            return unsafe_context_error(position, "safe markup in foreign content can break out of svg/math and mutate the tree; output plain values here and place markup at an html integration point")
+        }
+        return "".clone()
+    }
+    if code == 18 || code == 19 {
+        return unsafe_context_error(position, "dynamic output cannot be proven safe in this position; restructure the template so the html context is unambiguous")
+    }
+    if code == 13 {
+        if last == 11 && !has_raw { return "".clone() }
+        return unsafe_context_error(position, "srcdoc values are entity-decoded into a nested document; only |srcdoc on safe html may output here")
+    }
+    if code == 12 || code == 15 {
+        if code == 12 && (last == 8 || last == 9 || last == 10) && !has_raw { return "".clone() }
+        if code == 15 && (last == 9 || last == 12) && !has_raw { return "".clone() }
+        if is_numeric_code(last) { return "".clone() }
+        return unsafe_context_error(position, "only |css, |cssident, |cssurl, or a numeric filter may output into a style attribute")
+    }
+    if code == 10 || code == 11 {
+        if has_raw {
+            return unsafe_context_error(position, "|raw in a url attribute bypasses scheme validation; use |url")
+        }
+        if last == 4 { return "".clone() }
+        if last == 5 && proven_url_component(st) { return "".clone() }
+        if last == 12 || is_numeric_code(last) { return "".clone() }
+        return unsafe_context_error(position, "url attributes need |url for a whole url, or a component filter (|urlsegment, |query, |urlencode) after a literal path/query prefix")
+    }
+    if code == 1 {
+        if has_raw {
+            return unsafe_context_error(position, "|raw in an attribute can break out of it; drop |raw or use |attr")
+        }
+        if safe_producer {
+            let transformed = last == 3 || last == 4 || last == 5 || last == 6 ||
+                last == 7 || last == 8 || last == 9 || last == 12 || is_numeric_code(last)
+            if !transformed {
+                return unsafe_context_error(position, "macro/captured safe markup in an attribute can break out of it; use |attr on the result")
+            }
+        }
+        return "".clone()
+    }
+    if code == 2 {
+        if has_raw {
+            return unsafe_context_error(position, "|raw in an unquoted attribute can inject attributes; use |attr")
+        }
+        let ok_final = last == 3 || last == 5 || last == 6 || last == 7 ||
+            last == 12 || is_numeric_code(last)
+        if ok_final && !safe_producer { return "".clone() }
+        if ok_final && last == 3 { return "".clone() }
+        return unsafe_context_error(position, "unquoted attributes need |attr (or quote the attribute)")
+    }
+    "".clone()
+}
+
+// An output must be safe in every state control flow can leave.
+fn lint_output(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
+    for one in states_of(st) {
+        let err = lint_output_one(expr, one, safe_names)
+        if !err.is_empty() { return err }
+    }
+    "".clone()
+}
+
+// Include/block/macro-result producers may only emit into text.
+fn lint_producer(kind: str, st: HtmlState) -> str {
+    for one in states_of(st) {
+        let classified = html_context_one(one)
+        if classified.0 != 0 {
+            return unsafe_context_error(classified.1, "${kind} output is safe markup for html text only and cannot be placed here")
+        }
+    }
+    "".clone()
+}
+
+// Does this expression produce a Safe value worth tracking through
+// {% set %} for the attribute checks above?
+fn expr_produces_safe(expr: Expr, safe_names: Vec<str>) -> bool {
+    let codes = expr_filter_codes(expr)
+    if !codes.is_empty() {
+        let last = last_code(codes)
+        // Plain-text final filters clear safety.
+        if last == 4 || last == 5 || last == 6 || last == 7 || last == 8 ||
+            last == 9 || last == 10 || last == 12 || is_numeric_code(last) {
+            return false
+        }
+        return true
+    }
+    if expr_may_contain_safe(expr, safe_names) { return true }
+    false
+}
+
+// Could this expression evaluate to, or contain, a Safe value?
+// Used for loop-variable taint: iterating [capture] binds the
+// capture itself, so the variable is safe markup, not plain data.
+fn expr_may_contain_safe(expr: Expr, safe_names: Vec<str>) -> bool {
+    match expr {
+        .Lit(v) => is_safe(v),
+        .Path(parts) => !parts.is_empty() && safe_names.contains(parts[0]),
+        .Call(_, _) => true,
+        .ListLit(xs) => {
+            for x in xs { if expr_may_contain_safe(x, safe_names) { return true } }
+            false
+        },
+        .Bin(_, xs) => {
+            for x in xs { if expr_may_contain_safe(x, safe_names) { return true } }
+            false
+        },
+        .Filtered(inner, filters) => {
+            let codes = Vec.new<u64>()
+            for f in filters { codes.push(filter_code(f)) }
+            if !codes.is_empty() {
+                let last = last_code(codes)
+                if last == 4 || last == 5 || last == 6 || last == 7 ||
+                    last == 8 || last == 9 || last == 10 || last == 12 ||
+                    is_numeric_code(last) {
+                    return false
+                }
+                return true
+            }
+            expr_may_contain_safe(inner[0].clone(), safe_names)
+        },
+        _ => false,
+    }
+}
+
+fn union_names(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    for name in b {
+        if !out.contains(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+fn without_name(names: Vec<str>, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in names { if n != name { out.push(n.clone()) } }
+    out
+}
+
+// Annotate output contexts and collect the first lint violation.
+// Returns (nodes, end state, safe names, first error).
+struct LintBudget {
+    remaining: u64
+}
+
+// The budget is shared across every recursive walk (branches,
+// loop second iterations, fragment bodies) so deeply nested loops
+// cannot make compile-time lint exponential in the nesting depth.
+fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget: LintBudget) -> (Vec<Node>, HtmlState, Vec<str>, str) {
+    if budget.remaining < nodes.len() + 1 {
+        budget.remaining = 0
+        return (nodes.clone(), st.clone(), safe_names.clone(),
+            "UnsafeContext[ambiguous html position after control flow]: template lint exceeds node budget; simplify nested control flow".clone())
+    }
+    budget.remaining = budget.remaining - nodes.len() - 1
+    let out = Vec.new<Node>()
+    let state = st.clone()
+    let names = safe_names.clone()
+    let first_error = "".clone()
+    for node in nodes {
+        match node {
+            .Text(text) => {
+                state = html_feed(state, text)
+                out.push(.Text(text.clone()))
+            },
+            .Output(expr, _) => {
+                let classified = html_context(state)
+                let err = lint_output(expr, state, names)
+                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                state = html_after_output(state)
+                out.push(.Output(expr.clone(), classified.0))
+            },
+            .If(branches) => {
+                // Every branch starts from the same state; the
+                // state after the if is the merge of every branch
+                // end (and the entry state when there is no else),
+                // never just the last branch scanned.
+                let new_branches = Vec.new<(Expr, bool, Vec<Node>)>()
+                let ends = Vec.new<HtmlState>()
+                let merged_names = names.clone()
+                let has_else = false
+                for br in branches {
+                    if br.1 { has_else = true }
+                    let walked = lint_nodes(br.2, state, names, mut budget)
+                    if first_error.is_empty() { first_error = walked.3 }
+                    ends.push(walked.1.clone())
+                    merged_names = union_names(merged_names, walked.2)
+                    new_branches.push((br.0.clone(), br.1, walked.0))
+                }
+                if !has_else { ends.push(state.clone()) }
+                state = merge_states(ends)
+                names = merged_names
+                out.push(.If(new_branches))
+            },
+            .For(vars, list_expr, body, else_body) => {
+                // The body may run zero, one, or many times: lint
+                // it from the entry state and again from the merged
+                // entry-or-after-one-iteration state, so a context
+                // opened at the end of one iteration is the context
+                // the next iteration's output actually lands in.
+                // Iterating a container of safe markup binds safe
+                // markup, so the loop variables carry that taint.
+                let inner_names = names.clone()
+                for v in vars { inner_names = without_name(inner_names, v) }
+                if expr_may_contain_safe(list_expr, names) {
+                    for v in vars {
+                        if !inner_names.contains(v) { inner_names.push(v.clone()) }
+                    }
+                }
+                let walked = lint_nodes(body, state, inner_names, mut budget)
+                if first_error.is_empty() { first_error = walked.3 }
+                let seed = Vec.new<HtmlState>()
+                seed.push(state.clone())
+                seed.push(walked.1.clone())
+                let iter_state = merge_states(seed)
+                let walked2_nodes = walked.0.clone()
+                let walked2_state = walked.1.clone()
+                if state_key(walked.1) != state_key(state) || !walked.1.alts.is_empty() || !state.alts.is_empty() {
+                    let again = lint_nodes(body, iter_state, inner_names, mut budget)
+                    if first_error.is_empty() { first_error = again.3.clone() }
+                    walked2_nodes = again.0.clone()
+                    walked2_state = again.1.clone()
+                }
+                let walked_else = lint_nodes(else_body, state, inner_names, mut budget)
+                if first_error.is_empty() { first_error = walked_else.3 }
+                let ends = Vec.new<HtmlState>()
+                ends.push(walked.1.clone())
+                ends.push(walked2_state.clone())
+                if else_body.is_empty() {
+                    ends.push(state.clone())
+                } else {
+                    ends.push(walked_else.1.clone())
+                }
+                state = merge_states(ends)
+                names = union_names(names, walked_else.2)
+                out.push(.For(vars.clone(), list_expr.clone(), walked2_nodes.clone(), walked_else.0))
+            },
+            .Include(exprs, ignore_missing, with_context) => {
+                let err = lint_producer("include", state)
+                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                out.push(.Include(exprs.clone(), ignore_missing, with_context))
+            },
+            .Block(name, body, required) => {
+                let err = lint_producer("block", state)
+                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                let walked = lint_nodes(body, state, names, mut budget)
+                if first_error.is_empty() { first_error = walked.3 }
+                out.push(.Block(name.clone(), walked.0, required))
+            },
+            .Set(name, expr) => {
+                if expr_produces_safe(expr, names) {
+                    if !names.contains(name) { names.push(name.clone()) }
+                } else {
+                    names = without_name(names, name)
+                }
+                out.push(.Set(name.clone(), expr.clone()))
+            },
+            .SetBlock(name, filters, body) => {
+                let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
+                if first_error.is_empty() { first_error = walked.3 }
+                let codes = Vec.new<u64>()
+                for f in filters { codes.push(filter_code(f)) }
+                let plain_final = !codes.is_empty() &&
+                    (last_code(codes) == 4 || last_code(codes) == 5 || last_code(codes) == 6 ||
+                     last_code(codes) == 7 || last_code(codes) == 8 || last_code(codes) == 12 ||
+                     is_numeric_code(last_code(codes)))
+                if plain_final {
+                    names = without_name(names, name)
+                } else if !names.contains(name) {
+                    names.push(name.clone())
+                }
+                out.push(.SetBlock(name.clone(), filters.clone(), walked.0))
+            },
+            .MacroDef(name, params, body) => {
+                let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
+                if first_error.is_empty() { first_error = walked.3 }
+                out.push(.MacroDef(name.clone(), params.clone(), walked.0))
+            },
+            .FromImport(tpl, imports, with_context) => {
+                out.push(.FromImport(tpl.clone(), imports.clone(), with_context))
+            },
+            .ImportNs(tpl, alias, with_context) => {
+                out.push(.ImportNs(tpl.clone(), alias.clone(), with_context))
+            },
+            .CallBlock(expr, caller_params, body) => {
+                let err = lint_producer("call block", state)
+                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
+                if first_error.is_empty() { first_error = walked.3 }
+                out.push(.CallBlock(expr.clone(), caller_params.clone(), walked.0))
+            },
+            .With(assignments, body) => {
+                let inner_names = names.clone()
+                for assignment in assignments {
+                    if expr_produces_safe(assignment.1, names) {
+                        if !inner_names.contains(assignment.0) { inner_names.push(assignment.0.clone()) }
+                    } else {
+                        inner_names = without_name(inner_names, assignment.0)
+                    }
+                }
+                let walked = lint_nodes(body, state, inner_names, mut budget)
+                if first_error.is_empty() { first_error = walked.3 }
+                state = walked.1
+                out.push(.With(assignments.clone(), walked.0))
+            },
+            .FilterBlock(filters, body) => {
+                let err = lint_producer("filter block", state)
+                if first_error.is_empty() && !err.is_empty() { first_error = err }
+                let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
+                if first_error.is_empty() { first_error = walked.3 }
+                out.push(.FilterBlock(filters.clone(), walked.0))
+            },
+        }
+    }
+    (out.clone(), state.clone(), names.clone(), first_error.clone())
+}
+
+
 fn parse_compiled(src: str) -> Compiled {
     if src.len() > MAX_TEMPLATE_SOURCE_BYTES {
         let bad = empty_compiled()
@@ -2860,36 +4986,48 @@ fn parse_compiled(src: str) -> Compiled {
             let after_extends = if tag_end + 2 <= rest.len() {
                 rest[tag_end + 2..rest.len()].clone()
             } else { "".clone() }
+            // Blocks come from top-level AST nodes only, so a block
+            // inside a comment, raw section, if, or macro body can
+            // never become a ghost override.
             let blocks = Map.new<str, Vec<Node>>()
-            let extracted = extract_blocks(after_extends)
-            let err = extracted.1.clone()
-            extracted.0.for_each({ k, v =>
-                let parsed = parse_nodes(v)
-                match parsed {
-                    .Ok(nodes) => blocks.insert(k.clone(), nodes),
-                    .Err(m) => { err = m.clone() },
-                }
-            })
-            // Macros, imports and set assignments at the top level of
-            // a child template are available inside its blocks.
+            let err = "".clone()
+            let lint_error = "".clone()
             let macros = Map.new<str, MacroDefn>()
             let imports = Vec.new<ImportSpec>()
             let top_nodes = Vec.new<Node>()
+            let child_stray = false
             let top = parse_nodes(after_extends)
             match top {
-                .Ok(nodes) => {
+                .Ok(raw_nodes) => {
+                    let lint_budget = LintBudget { remaining: 20000 + src.len() }
+                    let walked = lint_nodes(raw_nodes, html_fresh(), Vec.new<str>(), mut lint_budget)
+                    let nodes = walked.0
+                    lint_error = walked.3
                     let found = collect_macros(nodes)
                     found.for_each({ k, v => macros.insert(k.clone(), v.clone()) })
                     for spec in collect_imports(nodes) { imports.push(spec.clone()) }
                     for node in nodes {
                         match node {
+                            .Block(block_name, body, _) => {
+                                if blocks.contains(block_name) {
+                                    err = "duplicate block name: ${block_name}"
+                                } else {
+                                    blocks.insert(block_name.clone(), body.clone())
+                                }
+                            },
                             .Set(_, _) => top_nodes.push(node.clone()),
                             .SetBlock(_, _, _) => top_nodes.push(node.clone()),
-                            _ => {},
+                            .MacroDef(_, _, _) => {},
+                            .FromImport(_, _, _) => {},
+                            .ImportNs(_, _, _) => {},
+                            .Text(t) => {
+                                if !t.trim().is_empty() { child_stray = true }
+                            },
+                            _ => { child_stray = true },
                         }
                     }
                 },
-                .Err(m) => { if err.is_empty() { err = m.clone() } },
+                .Err(m) => { err = m.clone() },
             }
             return Compiled {
                 parent_expr: parent_expr,
@@ -2900,21 +5038,30 @@ fn parse_compiled(src: str) -> Compiled {
                 top_nodes: top_nodes,
                 nodes: Vec.new<Node>(),
                 error: err,
+                lint_error: lint_error,
                 source_len: src.len(),
+                child_stray: child_stray,
             }
         }
     }
     match parse_nodes(src) {
-        .Ok(nodes) => Compiled {
-            parent_expr: .Lit(.Null),
-            has_parent: false,
-            blocks: Map.new<str, Vec<Node>>(),
-            macros: collect_macros(nodes),
-            imports: collect_imports(nodes),
-            top_nodes: Vec.new<Node>(),
-            nodes: nodes,
-            error: "".clone(),
-            source_len: src.len(),
+        .Ok(raw_nodes) => {
+            let lint_budget = LintBudget { remaining: 20000 + src.len() }
+            let walked = lint_nodes(raw_nodes, html_fresh(), Vec.new<str>(), mut lint_budget)
+            let nodes = walked.0
+            Compiled {
+                parent_expr: .Lit(.Null),
+                has_parent: false,
+                blocks: Map.new<str, Vec<Node>>(),
+                macros: collect_macros(nodes),
+                imports: collect_imports(nodes),
+                top_nodes: Vec.new<Node>(),
+                nodes: nodes,
+                error: "".clone(),
+                lint_error: walked.3,
+                source_len: src.len(),
+                child_stray: false,
+            }
         },
         .Err(m) => {
             let bad = empty_compiled()
@@ -2991,7 +5138,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
         if kind == "{{" {
             let expr = parse_expr(inner)
             if expr is .Err(msg) { return .Err(msg.clone()) }
-            nodes.push(.Output(match expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }))
+            nodes.push(.Output(match expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }, 0))
             pos = after
             continue
         }
@@ -3027,7 +5174,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             let vars = Vec.new<str>()
             for part in vars_text.split(",") {
                 let var_name = part.trim()
-                if !is_ident(var_name) { return .Err("bad for variable: ${var_name}") }
+                if !is_ident(var_name) || is_reserved_name(var_name) { return .Err("bad for variable: ${var_name}") }
                 vars.push(var_name.clone())
             }
             let list_text = rest[(in_idx ?? 0) + 4..rest.len()].trim()
@@ -3054,8 +5201,26 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             let o = open ?? 0
             let name = rest[0..o].trim()
             if !is_ident(name) { return .Err("bad macro name: ${name}") }
+            if name == "super" || name == "caller" || name == "loop" {
+                return .Err("macro name is reserved: ${name}")
+            }
+            for existing in nodes {
+                if existing is .MacroDef(prev, _, _) && prev == name {
+                    return .Err("duplicate macro: ${name}")
+                }
+            }
             let params = parse_macro_params(rest[o + 1..rest.len() - 1])
             if params is .Err(msg) { return .Err(msg.clone()) }
+            let seen_params = Vec.new<str>()
+            for param in match params { .Ok(v) => v, .Err(_) => Vec.new<(str, Expr, bool)>() } {
+                if param.0 == "varargs" || param.0 == "kwargs" || param.0 == "caller" || param.0 == "super" || param.0 == "loop" {
+                    return .Err("macro parameter name is reserved: ${param.0}")
+                }
+                if seen_params.contains(param.0) {
+                    return .Err("duplicate macro parameter: ${param.0}")
+                }
+                seen_params.push(param.0.clone())
+            }
             let body = collect_block(src, after, "macro", "endmacro", parsed.2)
             if body is .Err(msg) { return .Err(msg.clone()) }
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
@@ -3079,7 +5244,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
                 for part in rest[1..cp].clone().split(",") {
                     let param = part.trim()
                     if !param.is_empty() {
-                        if !is_ident(param) { return .Err("bad caller parameter: ${param}") }
+                        if !is_ident(param) || is_reserved_name(param) { return .Err("bad caller parameter: ${param}") }
                         caller_params.push(param.clone())
                     }
                 }
@@ -3107,11 +5272,14 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             if imp is .None { return .Err("bad from tag: ${inner}") }
             let tpl_name = unquote(rest[0..imp ?? 0])
             let import_tail = rest[(imp ?? 0) + 8..rest.len()].trim()
-            let with_context = true
+            // Imports are without context by default, as in Jinja:
+            // an imported macro must not see the caller's context
+            // (which may hold secrets) unless asked explicitly.
+            let with_context = false
             if import_tail.ends_with(" without context") {
-                with_context = false
                 import_tail = import_tail[0..import_tail.len() - 16].trim()
             } else if import_tail.ends_with(" with context") {
+                with_context = true
                 import_tail = import_tail[0..import_tail.len() - 13].trim()
             }
             let imports = Vec.new<(str, str)>()
@@ -3119,8 +5287,14 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
                 let p = part.trim()
                 let as_idx = find_opt(p, " as ", 0)
                 if as_idx is .Some(ai) {
-                    imports.push((p[0..ai].trim(), p[ai + 4..p.len()].trim()))
+                    let orig = p[0..ai].trim()
+                    let alias = p[ai + 4..p.len()].trim()
+                    if !is_ident(orig) || !is_ident(alias) || is_reserved_name(alias) {
+                        return .Err("bad import name: ${p}")
+                    }
+                    imports.push((orig, alias))
                 } else if !p.is_empty() {
+                    if !is_ident(p) { return .Err("bad import name: ${p}") }
                     imports.push((p.clone(), p.clone()))
                 }
             }
@@ -3132,11 +5306,11 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
         if word.0 == "import" {
             // {% import "tpl" as ns [with|without context] %}
             let rest = word.1
-            let with_context = true
+            let with_context = false
             if rest.ends_with(" without context") {
-                with_context = false
                 rest = rest[0..rest.len() - 16].trim()
             } else if rest.ends_with(" with context") {
+                with_context = true
                 rest = rest[0..rest.len() - 13].trim()
             }
             let as_idx = find_opt(rest, " as ", 0)
@@ -3144,7 +5318,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             let ai = as_idx ?? 0
             let tpl_name = unquote(rest[0..ai])
             let alias = rest[ai + 4..rest.len()].trim()
-            if !is_ident(alias) { return .Err("bad import alias: ${alias}") }
+            if !is_ident(alias) || is_reserved_name(alias) { return .Err("bad import alias: ${alias}") }
             nodes.push(.ImportNs(tpl_name, alias, with_context))
             pos = after
             continue
@@ -3225,7 +5399,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
                     return .Err("unknown block modifier: ${modifier}")
                 }
             }
-            let body = collect_block(src, after, "block", "endblock", parsed.2)
+            let body = collect_block_named(src, after, "block", "endblock", parsed.2, block_name.clone())
             if body is .Err(msg) { return .Err(msg.clone()) }
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
             let body_nodes = parse_nodes_depth(bb.0, depth + 1)
@@ -3240,7 +5414,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             let eq = find_set_eq(rest)
             if eq is .Some(eq_idx) {
                 let name = rest[0..eq_idx].trim()
-                if !is_ident(name) { return .Err("bad set name: ${name}") }
+                if !is_ident(name) || is_reserved_name(name) { return .Err("bad set name: ${name}") }
                 let expr = parse_expr(rest[eq_idx + 1..rest.len()].clone())
                 if expr is .Err(msg) { return .Err(msg.clone()) }
                 nodes.push(.Set(name, match expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }))
@@ -3260,7 +5434,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
                     filters.push(f.clone())
                 }
             }
-            if !is_ident(name) { return .Err("bad set name: ${name}") }
+            if !is_ident(name) || is_reserved_name(name) { return .Err("bad set name: ${name}") }
             let body = collect_block(src, after, "set", "endset", parsed.2)
             if body is .Err(msg) { return .Err(msg.clone()) }
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
@@ -3281,7 +5455,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
                     if eq is .None { return .Err("bad with assignment: ${p}") }
                     let eq_idx = eq ?? 0
                     let name = p[0..eq_idx].trim()
-                    if !is_ident(name) { return .Err("bad with name: ${name}") }
+                    if !is_ident(name) || is_reserved_name(name) { return .Err("bad with name: ${name}") }
                     let expr = parse_expr(p[eq_idx + 1..p.len()].clone())
                     if expr is .Err(msg) { return .Err(msg.clone()) }
                     assignments.push((name, match expr { .Ok(v) => v, .Err(_) => Expr.Lit(Value.Null) }))
@@ -3352,12 +5526,65 @@ fn find_set_eq(rest: str) -> Option<u64> {
 // Collect body until matching {% endX %}, honoring nesting of the same
 // tag and whitespace control on both boundary tags.
 // Returns (body, position after end tag, end tag trims following text).
+// Next {% %} statement tag at or after `from`, skipping output
+// tags, comments, and raw sections so a closing tag written inside
+// a string literal, comment, or raw body cannot end a block early.
+fn next_stmt_tag(src: str, from: u64) -> Option<u64> {
+    let pos = from
+    loop {
+        let out_tag = find_opt(src, "{{", pos)
+        let comment_tag = find_opt(src, "{#", pos)
+        let stmt_tag = find_opt(src, "{%", pos)
+        if stmt_tag is .None { return .None }
+        let st = stmt_tag ?? src.len()
+        if out_tag is .Some(ot) && ot < st {
+            let close = find_tag_close(src, ot + 2, "}}")
+            if close is .None { return .None }
+            pos = (close ?? src.len()) + 2
+            continue
+        }
+        if comment_tag is .Some(ct) && ct < st {
+            let close = find_opt(src, "#}", ct + 2)
+            if close is .None { return .None }
+            pos = (close ?? src.len()) + 2
+            continue
+        }
+        let close = find_tag_close(src, st + 2, "%}") ?? src.len()
+        let inner = tag_inner(src[st + 2..close]).0
+        if tag_word(inner).0 == "raw" && tag_word(inner).1.is_empty() {
+            let end = find_opt(src, "{%", close + 2)
+            // Skip to just past the matching endraw tag.
+            let scan = close + 2
+            let skipped = false
+            loop {
+                let nt = find_opt(src, "{%", scan)
+                if nt is .None { return .None }
+                let n = nt ?? src.len()
+                let nc = find_tag_close(src, n + 2, "%}") ?? src.len()
+                if tag_word(tag_inner(src[n + 2..nc]).0).0 == "endraw" {
+                    pos = nc + 2
+                    skipped = true
+                    break
+                }
+                scan = nc + 2
+            }
+            if skipped { continue }
+            return .None
+        }
+        return .Some(st)
+    }
+}
+
 fn collect_block(src: str, from: u64, open_word: str, end_word: str, open_trim_right: bool) -> Result<(str, u64, bool), str> {
+    collect_block_named(src, from, open_word, end_word, open_trim_right, "".clone())
+}
+
+fn collect_block_named(src: str, from: u64, open_word: str, end_word: str, open_trim_right: bool, end_name: str) -> Result<(str, u64, bool), str> {
     let body_start = if open_trim_right { skip_ws(src, from) } else { from }
     let depth: u64 = 1
     let pos = from
     loop {
-        let tag = find_opt(src, "{%", pos)
+        let tag = next_stmt_tag(src, pos)
         if tag is .None { return .Err("unclosed ${open_word} tag") }
         let t = tag ?? src.len()
         let close = find_tag_close(src, t + 2, "%}") ?? src.len()
@@ -3367,6 +5594,15 @@ fn collect_block(src: str, from: u64, open_word: str, end_word: str, open_trim_r
         if word == open_word {
             depth = depth + 1
         } else if word == end_word {
+            let rest = tag_word(inner).1
+            if depth == 1 {
+                if end_name.is_empty() && !rest.is_empty() {
+                    return .Err("bad ${end_word} tag: ${inner}")
+                }
+                if !end_name.is_empty() && !rest.is_empty() && rest != end_name {
+                    return .Err("${end_word} name ${rest} does not match ${end_name}")
+                }
+            }
             depth = depth - 1
             if depth == 0 {
                 let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
@@ -3389,7 +5625,7 @@ fn collect_block_else(src: str, from: u64, open_word: str, end_word: str, open_t
     let if_depth: u64 = 0
     let pos = from
     loop {
-        let tag = find_opt(src, "{%", pos)
+        let tag = next_stmt_tag(src, pos)
         if tag is .None { return .Err("unclosed ${open_word} tag") }
         let t = tag ?? src.len()
         let close = find_tag_close(src, t + 2, "%}") ?? src.len()
@@ -3401,11 +5637,16 @@ fn collect_block_else(src: str, from: u64, open_word: str, end_word: str, open_t
             if if_depth > 0 { if_depth = if_depth - 1 }
         } else if word == open_word {
             depth = depth + 1
+        } else if word == "else" && depth == 1 && if_depth == 0 && !has_else && !tag_word(parsed.0).1.is_empty() {
+            return .Err("bad else tag: ${parsed.0}")
         } else if word == "else" && depth == 1 && if_depth == 0 && !has_else {
             has_else = true
             body_end_at = if parsed.1 { trim_ws_back(src, t) } else { t }
             else_start = if parsed.2 { skip_ws(src, close + 2) } else { close + 2 }
         } else if word == end_word {
+            if depth == 1 && !tag_word(parsed.0).1.is_empty() {
+                return .Err("bad ${end_word} tag: ${parsed.0}")
+            }
             depth = depth - 1
             if depth == 0 {
                 let end_at = if parsed.1 { trim_ws_back(src, t) } else { t }
@@ -3433,6 +5674,9 @@ fn collect_raw(src: str, from: u64, open_trim_right: bool) -> Result<(str, u64, 
         let close = find_tag_close(src, t + 2, "%}") ?? src.len()
         let parsed = tag_inner(src[t + 2..close])
         if tag_word(parsed.0).0 == "endraw" {
+            if !tag_word(parsed.0).1.is_empty() {
+                return .Err("bad endraw tag: ${parsed.0}")
+            }
             let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
             let body = if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }
             return .Ok((body, close + 2, parsed.2))
@@ -3450,7 +5694,7 @@ fn collect_if(src: str, from: u64, first_cond: str, open_trim_right: bool) -> Re
     let depth: u64 = 1
     let pos = from
     loop {
-        let tag = find_opt(src, "{%", pos)
+        let tag = next_stmt_tag(src, pos)
         if tag is .None { return .Err("unclosed if tag".clone()) }
         let t = tag ?? src.len()
         let close = find_tag_close(src, t + 2, "%}") ?? src.len()
@@ -3460,6 +5704,9 @@ fn collect_if(src: str, from: u64, first_cond: str, open_trim_right: bool) -> Re
         if word.0 == "if" {
             depth = depth + 1
         } else if word.0 == "endif" {
+            if depth == 1 && !word.1.is_empty() {
+                return .Err("bad endif tag: ${inner}")
+            }
             depth = depth - 1
             if depth == 0 {
                 let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
@@ -3471,6 +5718,8 @@ fn collect_if(src: str, from: u64, first_cond: str, open_trim_right: bool) -> Re
             branches.push((cond.clone(), if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }))
             cond = word.1
             body_start = if parsed.2 { skip_ws(src, close + 2) } else { close + 2 }
+        } else if depth == 1 && word.0 == "else" && !word.1.is_empty() {
+            return .Err("bad else tag: ${inner}")
         } else if depth == 1 && word.0 == "else" {
             let body_end = if parsed.1 { trim_ws_back(src, t) } else { t }
             branches.push((cond.clone(), if body_end > body_start { src[body_start..body_end].clone() } else { "".clone() }))
@@ -3486,21 +5735,50 @@ fn collect_if(src: str, from: u64, first_cond: str, open_trim_right: bool) -> Re
 // Register one import spec into env.macros. Names a more-derived
 // template already defined (env.protected) are left alone. Imported
 // macros remember their home template's macros as siblings.
+// Macros of a template including those inherited from its parent
+// chain (most-derived wins). A dynamic extends name cannot be
+// resolved here, so only the template's own macros are imported.
+fn template_macros(e: Engine, name: str, depth: u64) -> Map<str, MacroDefn> {
+    let out = Map.new<str, MacroDefn>()
+    if depth > 16 { return out }
+    let tpl = match e.compiled.get_view(name) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    if tpl.has_parent {
+        let parent_name = match tpl.parent_expr {
+            .Lit(v) => display(v),
+            _ => "".clone(),
+        }
+        if !parent_name.is_empty() && parent_name != name && template_allowed(e, parent_name) {
+            let inherited = template_macros(e, parent_name, depth + 1)
+            inherited.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+        }
+    }
+    tpl.macros.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+    out
+}
+
 fn register_import(e: Engine, mut env: Env, spec: ImportSpec) -> Result<u64, str> {
     if !valid_template_name(spec.tpl) {
         return .Err("invalid template name: ${spec.tpl}")
     }
-    let src_tpl = e.compiled.get_view(spec.tpl)
-    if src_tpl is .None { return .Err("import template not found: ${spec.tpl}") }
-    let tpl = src_tpl ?? empty_compiled()
+    if !template_allowed(e, spec.tpl) {
+        return .Err("template not allowed: ${spec.tpl}")
+    }
+    let tpl = match e.compiled.get_view(spec.tpl) {
+        .Some(t) => t,
+        .None => return .Err("import template not found: ${spec.tpl}"),
+    }
     if !tpl.error.is_empty() { return .Err(tpl.error.clone()) }
+    let all_macros = template_macros(e, spec.tpl, 0)
     if spec.is_namespace {
         let registered: u64 = 0
-        tpl.macros.for_each({ k, v =>
+        all_macros.for_each({ k, v =>
             let key = "${spec.alias}.${k}"
             if !env.protected.contains(key) {
                 let defn = v.clone()
-                defn.home = tpl.macros.clone()
+                defn.home = all_macros.clone()
                 defn.with_context = spec.with_context
                 env.macros.insert(key, defn)
                 registered = registered + 1
@@ -3509,11 +5787,11 @@ fn register_import(e: Engine, mut env: Env, spec: ImportSpec) -> Result<u64, str
         return .Ok(registered)
     }
     for imp in spec.names {
-        match tpl.macros.get_view(imp.0) {
+        match all_macros.get_view(imp.0) {
             .Some(defn) => {
                 if !env.protected.contains(imp.1) {
                     let copy = defn.to_owned()
-                    copy.home = tpl.macros.clone()
+                    copy.home = all_macros.clone()
                     copy.with_context = spec.with_context
                     env.macros.insert(imp.1.clone(), copy)
                 }
@@ -3524,9 +5802,17 @@ fn register_import(e: Engine, mut env: Env, spec: ImportSpec) -> Result<u64, str
     .Ok(1)
 }
 
-fn render_compiled(e: Engine, c: Compiled, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
+fn render_compiled(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, c: Compiled, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
+    env.steps = env.steps + 1
+    if env.steps > MAX_RENDER_STEPS {
+        return .Err("template render exceeds ${MAX_RENDER_STEPS} step budget")
+    }
     if env.depth > 64 { return .Err("template recursion too deep".clone()) }
     if !c.error.is_empty() { return .Err(c.error.clone()) }
+    if lint_enabled(e) && !c.lint_error.is_empty() { return .Err(c.lint_error.clone()) }
+    if env.strict && c.child_stray {
+        return .Err("child template content outside blocks is not allowed in strict mode".clone())
+    }
     // This template's macros and imports fill in names a more-derived
     // template has not already claimed.
     c.macros.for_each({ k, v =>
@@ -3541,9 +5827,9 @@ fn render_compiled(e: Engine, c: Compiled, mut env: Env, mut out: std.bytes.Byte
     if c.has_parent {
         // Child top-level set assignments run before the parent.
         let sink = std.bytes.Bytes.with_capacity(64)
-        let top_r = render_nodes(e, c.top_nodes, mut env, mut sink)
+        let top_r = render_nodes(e, ctx, mut stack, c.top_nodes, mut env, mut sink)
         if top_r is .Err(msg) { return .Err(msg.clone()) }
-        let parent_name_r = eval_expr(e, mut env, c.parent_expr)
+        let parent_name_r = eval_expr(e, ctx, mut stack, mut env, c.parent_expr)
         if parent_name_r is .Err(msg) { return .Err(msg.clone()) }
         let parent_name = display(match parent_name_r { .Ok(v) => v, .Err(_) => Value.Null })
         if parent_name.is_empty() {
@@ -3552,22 +5838,35 @@ fn render_compiled(e: Engine, c: Compiled, mut env: Env, mut out: std.bytes.Byte
         if !valid_template_name(parent_name) {
             return .Err("invalid template name: ${parent_name}")
         }
+        if !template_allowed(e, parent_name) {
+            return .Err("template not allowed: ${parent_name}")
+        }
         let parent = e.compiled.get_view(parent_name)
         if parent is .None { return .Err("parent template not found: ${parent_name}") }
         // Protect everything this template defined from ancestors,
         // and put its blocks at the front of the override chain.
         let saved_protected = env.protected.clone()
-        c.macros.for_each({ k, _v =>
+        let macro_keys = c.macros.keys_view()
+        let macro_index: u64 = 0
+        loop {
+            if macro_index >= macro_keys.len() { break }
+            let k = macro_keys[macro_index]
             if !env.protected.contains(k) { env.protected.push(k.clone()) }
-        })
+            macro_index = macro_index + 1
+        }
         for spec in c.imports {
             if spec.is_namespace {
                 let prefix = "${spec.alias}."
-                env.macros.for_each({ k, _v =>
+                let known_keys = env.macros.keys_view()
+                let known_index: u64 = 0
+                loop {
+                    if known_index >= known_keys.len() { break }
+                    let k = known_keys[known_index]
                     if k.starts_with(prefix) && !env.protected.contains(k) {
                         env.protected.push(k.clone())
                     }
-                })
+                    known_index = known_index + 1
+                }
             } else {
                 for imp in spec.names {
                     if !env.protected.contains(imp.1) { env.protected.push(imp.1.clone()) }
@@ -3576,61 +5875,92 @@ fn render_compiled(e: Engine, c: Compiled, mut env: Env, mut out: std.bytes.Byte
         }
         env.chain.push(c.blocks.clone())
         env.depth = env.depth + 1
-        let r = render_compiled(e, parent ?? empty_compiled(), mut env, mut out)
+        let r: Result<(), str> = match parent {
+            .Some(p) => render_compiled(e, ctx, mut stack, p, mut env, mut out),
+            .None => .Err("parent template not found: ${parent_name}"),
+        }
         env.depth = env.depth - 1
-        let _ = try env.chain.pop()
+        env.chain.truncate(env.chain.len() - 1)
         env.protected = saved_protected
         return r
     }
-    render_nodes(e, c.nodes, mut env, mut out)
+    render_nodes(e, ctx, mut stack, c.nodes, mut env, mut out)
 }
 
 // Items a for loop walks: list items, map keys (or key/value pairs
 // when two variables are named), or the characters of a string.
+fn map_loop_items(m: Map<str, Value>, var_count: u64) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    for key in sorted_keys(m) {
+        if var_count > 1 {
+            let pair = Vec.new<Value>()
+            pair.push(.Text(key.clone()))
+            pair.push(m.lookup(key) ?? .Null)
+            out.push(.List(pair))
+        } else {
+            out.push(.Text(key.clone()))
+        }
+    }
+    out
+}
+
 fn loop_items(move value: Value, var_count: u64) -> Vec<Value> {
     match value {
         .List(xs) => xs,
-        .Map(m) => {
-            let out = Vec.new<Value>()
-            for key in sorted_keys(m) {
-                if var_count > 1 {
-                    let pair = Vec.new<Value>()
-                    pair.push(.Text(key.clone()))
-                    pair.push(m.lookup(key) ?? .Null)
-                    out.push(.List(pair))
-                } else {
-                    out.push(.Text(key.clone()))
-                }
-            }
-            out
-        },
+        .Map(m) => map_loop_items(m, var_count),
         .Text(s) => char_values(s),
         .Safe(s) => char_values(s),
         _ => Vec.new<Value>(),
     }
 }
 
-fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
-    for node in nodes {
-        env.steps = env.steps + 1
-        if env.steps > MAX_RENDER_STEPS {
-            return .Err("template render exceeds ${MAX_RENDER_STEPS} step budget")
+// The same items from a borrowed context value: a list is borrowed
+// in place, so iterating it clones neither the list nor its items.
+// Only generated items (map keys, characters) allocate.
+fn loop_items_view(value: Value, var_count: u64) -> LoopItems from { value } {
+    match value {
+        .List(xs) => .Borrowed(xs),
+        .Map(m) => .Owned(map_loop_items(m, var_count)),
+        .Text(s) => .Owned(char_values(s)),
+        .Safe(s) => .Owned(char_values(s)),
+        _ => .Owned(Vec.new<Value>()),
+    }
+}
+
+fn render_nodes(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
+    let node_index: u64 = 0
+    loop {
+        if node_index >= nodes.len() { break }
+        // Incremental output budget: refuse as soon as a buffer
+        // passes the cap instead of building the whole render first.
+        // Nested captures (macro/set/filter/call) render through
+        // here too, so each of their buffers is bounded as well.
+        if out.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
         }
+        let r = render_node(e, ctx, mut stack, nodes[node_index], mut env, mut out)
+        node_index = node_index + 1
+        if r is .Err(msg) { return .Err(msg.clone()) }
+    }
+    .Ok(())
+}
+
+fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node: Node, mut env: Env, mut out: std.bytes.Bytes) -> Result<(), str> {
         match node {
             .Text(s) => out.push_str(s),
-            .Output(expr) => {
-                let r = eval_output(e, mut env, expr, mut out)
+            .Output(expr, ctx_code) => {
+                let r = eval_output(e, ctx, mut stack, mut env, expr, ctx_code, mut out)
                 if r is .Err(msg) { return .Err(msg.clone()) }
             },
             .Set(name, expr) => {
-                let v = eval_expr(e, mut env, expr)
+                let v = eval_expr(e, ctx, mut stack, mut env, expr)
                 if v is .Err(msg) { return .Err(msg.clone()) }
                 env.locals.push((name.clone(), match v { .Ok(x) => x, .Err(_) => Value.Null }))
             },
             .SetBlock(name, filters, body) => {
                 let buf = std.bytes.Bytes.with_capacity(256)
                 let base = env.locals.len()
-                let r = render_nodes(e, body, mut env, mut buf)
+                let r = render_nodes(e, ctx, mut stack, body, mut env, mut buf)
                 loop {
                     if env.locals.len() <= base { break }
                     let _ = try env.locals.pop()
@@ -3639,7 +5969,7 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                 let captured: Value = .Safe(buf.to_str() ?? "".clone())
                 let v = captured
                 for f in filters {
-                    let fr = apply_filter(e, mut env, v, f)
+                    let fr = apply_filter(e, ctx, mut stack, mut env, v, f)
                     if fr is .Err(msg) { return .Err(msg.clone()) }
                     v = match fr { .Ok(pair) => pair.0, .Err(_) => Value.Null }
                 }
@@ -3666,15 +5996,23 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                 caller.caller_params = caller_params.clone()
                 caller.caller_locals = env.locals.clone()
                 caller.caller_loops = env.loops.clone()
-                caller.caller_loop_items = env.loop_items.clone()
+                caller.caller_loop_items = Vec.new<Vec<Value>>()
+                for items in stack {
+                    caller.caller_loop_items.push(match items {
+                        .Owned(xs) => xs.clone(),
+                        .Borrowed(xs) => xs.to_owned(),
+                    })
+                }
+                caller.caller_loop_vars = env.loop_vars.clone()
                 caller.caller_supers = env.supers.clone()
-                caller.caller_context = env.context.clone()
+                caller.caller_context = ctx.clone()
+                caller.caller_macros = env.macros.clone()
                 let saved_caller: Option<MacroDefn> = match env.macros.get_view("caller") {
                     .Some(previous) => .Some(previous.to_owned()),
                     .None => .None,
                 }
                 env.macros.insert("caller".clone(), caller)
-                let v = eval_expr(e, mut env, expr)
+                let v = eval_expr(e, ctx, mut stack, mut env, expr)
                 match saved_caller {
                     .Some(previous) => env.macros.insert("caller".clone(), previous.clone()),
                     .None => {
@@ -3691,8 +6029,12 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
             },
             .With(assignments, body) => {
                 let base = env.locals.len()
-                for assignment in assignments {
-                    let v = eval_expr(e, mut env, assignment.1)
+                let assignment_index: u64 = 0
+                loop {
+                    if assignment_index >= assignments.len() { break }
+                    let assignment = assignments[assignment_index].clone()
+                    assignment_index = assignment_index + 1
+                    let v = eval_expr(e, ctx, mut stack, mut env, assignment.1)
                     if v is .Err(msg) {
                         loop {
                             if env.locals.len() <= base { break }
@@ -3702,7 +6044,7 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                     }
                     env.locals.push((assignment.0.clone(), match v { .Ok(x) => x, .Err(_) => Value.Null }))
                 }
-                let r = render_nodes(e, body, mut env, mut out)
+                let r = render_nodes(e, ctx, mut stack, body, mut env, mut out)
                 loop {
                     if env.locals.len() <= base { break }
                     let _ = try env.locals.pop()
@@ -3711,80 +6053,156 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
             },
             .FilterBlock(filters, body) => {
                 let buf = std.bytes.Bytes.with_capacity(256)
-                let r = render_nodes(e, body, mut env, mut buf)
+                let saved_locals = env.locals.clone()
+                let saved_macros = env.macros.clone()
+                let r = render_nodes(e, ctx, mut stack, body, mut env, mut buf)
+                env.locals = saved_locals
+                env.macros = saved_macros
                 if r is .Err(msg) { return .Err(msg.clone()) }
                 let v: Value = .Safe(buf.to_str() ?? "".clone())
                 for f in filters {
-                    let fr = apply_filter(e, mut env, v, f)
+                    let fr = apply_filter(e, ctx, mut stack, mut env, v, f)
                     if fr is .Err(msg) { return .Err(msg.clone()) }
                     v = match fr { .Ok(pair) => pair.0, .Err(_) => Value.Null }
                 }
                 write_value(mut out, v, is_safe(v))
             },
             .If(branches) => {
-                for br in branches {
+                let branch_index: u64 = 0
+                loop {
+                    if branch_index >= branches.len() { break }
+                    let br = branches[branch_index]
+                    branch_index = branch_index + 1
                     let take = br.1
                     if !take {
-                        let cond = eval_expr(e, mut env, br.0)
+                        let cond = eval_truthy(e, ctx, mut stack, mut env, br.0)
                         if cond is .Err(msg) { return .Err(msg.clone()) }
-                        take = truthy(match cond { .Ok(x) => x, .Err(_) => Value.Null })
+                        take = match cond { .Ok(x) => x, .Err(_) => false }
                     }
                     if take {
-                        let r = render_nodes(e, br.2, mut env, mut out)
+                        let r = render_nodes(e, ctx, mut stack, br.2, mut env, mut out)
                         if r is .Err(msg) { return .Err(msg.clone()) }
                         break
                     }
                 }
             },
             .For(vars, list_expr, body, else_body) => {
-                let items_r = eval_expr(e, mut env, list_expr)
-                if items_r is .Err(msg) { return .Err(msg.clone()) }
-                let items = loop_items(move match items_r { .Ok(x) => x, .Err(_) => Value.Null }, vars.len())
-                if items.is_empty() {
-                    let r = render_nodes(e, else_body, mut env, mut out)
+                // A list reached by path from the context is
+                // borrowed in place: neither the list nor its items
+                // are cloned. A shadowed path (a local or outer
+                // loop variable) and any other iterable expression
+                // evaluate to an owned value first, as before.
+                let items_index = stack.len()
+                let path_handled = false
+                if list_expr is .Path(parts) && (parts.is_empty() || parts[0] != "loop" || env.loops.is_empty()) {
+                    if !parts.is_empty() && !env.context_hidden && !path_shadowed(env, parts[0]) {
+                        let found: Option<view Value> = match ctx.get_view(parts[0]) {
+                            .Some(v) => walk_path(v, parts, 1),
+                            .None => .None,
+                        }
+                        match found {
+                            .Some(iterable) => {
+                                if env.strict {
+                                    let ok_iter = match iterable {
+                                        .List(_) => true, .Map(_) => true,
+                                        .Text(_) => true, .Safe(_) => true, _ => false,
+                                    }
+                                    if !ok_iter {
+                                        return .Err("for loop needs a list, map, or string in strict mode, not ${type_name(iterable)}")
+                                    }
+                                }
+                                stack.push(loop_items_view(iterable, vars.len()))
+                            },
+                            .None => {
+                                if env.strict {
+                                    return .Err(undefined_error(parts))
+                                }
+                                stack.push(.Owned(Vec.new<Value>()))
+                            },
+                        }
+                        path_handled = true
+                    }
+                }
+                if !path_handled {
+                    let items_r = eval_expr(e, ctx, mut stack, mut env, list_expr)
+                    if items_r is .Err(msg) { return .Err(msg.clone()) }
+                    let iterable = match items_r { .Ok(x) => x, .Err(_) => Value.Null }
+                    if env.strict {
+                        let ok_iter = match iterable {
+                            .List(_) => true, .Map(_) => true,
+                            .Text(_) => true, .Safe(_) => true, _ => false,
+                        }
+                        if !ok_iter {
+                            return .Err("for loop needs a list, map, or string in strict mode, not ${type_name(iterable)}")
+                        }
+                    }
+                    stack.push(.Owned(loop_items(move iterable, vars.len())))
+                }
+                let item_count = loop_items_len(stack[items_index])
+                if item_count == 0 {
+                    stack.truncate(items_index)
+                    let r = render_nodes(e, ctx, mut stack, else_body, mut env, mut out)
                     if r is .Err(msg) { return .Err(msg.clone()) }
                 } else {
                     let base = env.locals.len()
-                    let item_count = items.len()
-                    env.loop_items.push(move items)
                     let i: u64 = 0
                     loop {
                         if i >= item_count { break }
-                        let item = env.loop_items[env.loop_items.len() - 1][i].clone()
+                        env.steps = env.steps + 1
+                        if env.steps > MAX_RENDER_STEPS {
+                            stack.truncate(items_index)
+                            return .Err("template render exceeds ${MAX_RENDER_STEPS} step budget")
+                        }
                         if vars.len() == 1 {
-                            env.locals.push((vars[0].clone(), item.clone()))
+                            // Bind by index: resolving the variable
+                            // borrows the item, nothing is cloned
+                            // per iteration.
+                            env.loop_vars.push(LoopVar {
+                                name: vars[0].clone(),
+                                items_index: items_index,
+                                item_index: i,
+                                locals_base: base,
+                            })
                         } else {
+                            let item = loop_item_view(stack, items_index, i)
                             let vi: u64 = 0
                             for var_name in vars {
-                                let bound = match item {
+                                let bound: Value = match item {
                                     .List(pair) => if vi < pair.len() { pair[vi].clone() } else { Value.Null },
-                                    _ => if vi == 0 { item.clone() } else { Value.Null },
+                                    _ => if vi == 0 { item.to_owned() } else { Value.Null },
                                 }
                                 env.locals.push((var_name.clone(), bound))
                                 vi = vi + 1
                             }
                         }
                         env.loops.push(LoopState { index: i, len: item_count })
-                        let r = render_nodes(e, body, mut env, mut out)
+                        let r = render_nodes(e, ctx, mut stack, body, mut env, mut out)
                         let _ = try env.loops.pop()
+                        if vars.len() == 1 {
+                            let _ = try env.loop_vars.pop()
+                        }
                         loop {
                             if env.locals.len() <= base { break }
                             let _ = try env.locals.pop()
                         }
                         if r is .Err(msg) {
-                            let _ = try env.loop_items.pop()
+                            stack.truncate(items_index)
                             return .Err(msg.clone())
                         }
                         i = i + 1
                     }
-                    let _ = try env.loop_items.pop()
+                    stack.truncate(items_index)
                 }
             },
             .Include(exprs, ignore_missing, with_context) => {
                 let rendered = false
                 let last_name = "".clone()
-                for name_expr in exprs {
-                    let name_r = eval_expr(e, mut env, name_expr)
+                let name_index: u64 = 0
+                loop {
+                    if name_index >= exprs.len() { break }
+                    let name_expr = exprs[name_index].clone()
+                    name_index = name_index + 1
+                    let name_r = eval_expr(e, ctx, mut stack, mut env, name_expr)
                     if name_r is .Err(msg) { return .Err(msg.clone()) }
                     let name = display(match name_r { .Ok(x) => x, .Err(_) => Value.Null })
                     last_name = name.clone()
@@ -3793,6 +6211,9 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                     // absent templates, not invalid names.
                     if !valid_template_name(name) {
                         return .Err("invalid template name: ${name}")
+                    }
+                    if !template_allowed(e, name) {
+                        return .Err("template not allowed: ${name}")
                     }
                     let inc = e.compiled.get_view(name)
                     if inc is .None { continue }
@@ -3804,26 +6225,33 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                     let saved_chain = env.chain.clone()
                     let saved_supers = env.supers.clone()
                     let saved_protected = env.protected.clone()
-                    let saved_context = env.context.clone()
                     let saved_locals = env.locals.clone()
+                    let saved_loop_vars = env.loop_vars.clone()
+                    let saved_hidden = env.context_hidden
                     env.chain = Vec.new<Map<str, Vec<Node>>>()
                     env.supers = Vec.new<BlockFrame>()
                     env.protected = Vec.new<str>()
                     if !with_context {
-                        env.context = Map.new<str, Value>()
                         env.locals = Vec.new<(str, Value)>()
+                        env.loop_vars = Vec.new<LoopVar>()
+                        env.context_hidden = true
                     }
                     env.depth = env.depth + 1
-                    let r = render_compiled(e, inc ?? empty_compiled(), mut env, mut out)
+                    let r: Result<(), str> = match inc {
+                        .Some(tpl) => render_compiled(e, ctx, mut stack, tpl, mut env, mut out),
+                        .None => .Ok(()),
+                    }
                     env.depth = env.depth - 1
                     env.macros = saved_macros
                     env.chain = saved_chain
                     env.supers = saved_supers
                     env.protected = saved_protected
-                    if !with_context {
-                        env.context = saved_context
-                        env.locals = saved_locals
-                    }
+                    // Locals are restored either way: a {% set %}
+                    // inside an include never leaks back into the
+                    // including template.
+                    env.locals = saved_locals
+                    env.loop_vars = saved_loop_vars
+                    env.context_hidden = saved_hidden
                     if r is .Err(msg) { return .Err(msg.clone()) }
                     rendered = true
                     break
@@ -3858,8 +6286,8 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                 let base = env.locals.len()
                 env.protected = Vec.new<str>()
                 env.supers.push(BlockFrame { name: name.clone(), default_body: body.clone(), next_index: frame_next, has_super: has_super })
-                let r = render_nodes(e, content, mut env, mut out)
-                let _ = try env.supers.pop()
+                let r = render_nodes(e, ctx, mut stack, content, mut env, mut out)
+                env.supers.truncate(env.supers.len() - 1)
                 env.macros = saved_macros
                 env.protected = saved_protected
                 loop {
@@ -3869,6 +6297,5 @@ fn render_nodes(e: Engine, nodes: Vec<Node>, mut env: Env, mut out: std.bytes.By
                 if r is .Err(msg) { return .Err(msg.clone()) }
             },
         }
-    }
     .Ok(())
 }

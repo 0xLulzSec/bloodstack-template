@@ -134,7 +134,7 @@ test "truncate filter" {
 }
 
 test "urlencode filter" {
-    assert ok(render("{{ query | urlencode }}", c2())) == "a%20b/c%3Fd%3De%26f"
+    assert ok(render("{{ query | urlencode }}", c2())) == "a%20b%2Fc%3Fd%3De%26f"
 }
 
 test "json filter" {
@@ -143,8 +143,12 @@ test "json filter" {
     u.insert("name", text("<Ana>"))
     u.insert("admin", boolean(true))
     c.insert("user", .Map(u))
-    assert ok(render("{{ user | json }}", c)) == "{\"name\":\"\\u003cAna\\u003e\",\"admin\":true}"
-    assert ok(render("{{ xs | json }}", c)) == "[\"a\",\"b\",\"c\"]"
+    // JSON is plain text: structural quotes are escaped on output,
+    // so it cannot break out of a quoted attribute. |raw is the
+    // explicit opt-in for a <script> element.
+    assert ok(render("{{ user | json }}", c)) == "{&quot;name&quot;:&quot;\\u003cAna\\u003e&quot;,&quot;admin&quot;:true}"
+    assert ok(render("{{ user | json | raw }}", c)) == "{\"name\":\"\\u003cAna\\u003e\",\"admin\":true}"
+    assert ok(render("{{ xs | json }}", c)) == "[&quot;a&quot;,&quot;b&quot;,&quot;c&quot;]"
     assert ok(render("{{ n | tojson }}", c)) == "7"
 }
 
@@ -454,4 +458,833 @@ test "extra filters" {
     assert ok(render("{{ -5 | abs }} {{ \"42\" | int + 1 }}", c2())) == "5 43"
     assert ok(render("{{ xs | sort | join(\"-\") }}", c2())) == "a-b-c"
     assert ok(render("{{ \"<p>hi</p>\" | striptags }}", c2())) == "hi"
+}
+
+test "strict mode undefined variable attribute index and filter" {
+    // Default is lenient and documented as such.
+    assert ok(render("[{{ nope }}][{{ nope.attr }}]", c2())) == "[][]"
+    // Strict is opt-in: undefined variable, attribute, index, and
+    // loop field are errors, as is an unknown filter.
+    assert render_strict("{{ nope }}", c2()) is .Err(_)
+    assert render_strict("{{ nope.attr }}", c2()) is .Err(_)
+    let c = c2()
+    let u = Map.new<str, Value>()
+    u.insert("name", text("Budi"))
+    c.insert("user", .Map(u))
+    assert render_strict("{{ user.age }}", c) is .Err(_)
+    assert render_strict("{{ xs.9 }}", c) is .Err(_)
+    assert render_strict("{{ name | nosuchfilter }}", c) is .Err(_)
+    assert render_strict("{% for x in xs %}{{ loop.bogus }}{% endfor %}", c) is .Err(_)
+    assert render_strict("{% if nope %}Y{% endif %}", c) is .Err(_)
+    assert render_strict("{% for x in nope %}{{ x }}{% endfor %}", c) is .Err(_)
+    assert render_strict("{% set y = nope %}{{ y }}", c) is .Err(_)
+    assert render_strict("{{ nope + 1 }}", c) is .Err(_)
+    assert render_strict("{% macro m(a) %}{{ a }}{% endmacro %}{{ m() }}", c) is .Err(_)
+    // Defined values render normally in strict mode.
+    assert ok(render_strict("{{ user.name }} {{ xs.1 }}", c)) == "Budi b"
+    let e = Engine.new()
+    e.set_strict(true)
+    e.add("page", "{{ name }}")
+    assert ok(e.render("page", c)) == "Ana"
+    e.add("bad", "{{ nope }}")
+    assert e.render("bad", c) is .Err(_)
+    let e2 = Engine.new_strict()
+    assert e2.render_str("{{ nope }}", c) is .Err(_)
+}
+
+test "strict mode defined test and default filter still work" {
+    assert ok(render_strict("{% if nope is not defined %}none{% endif %}{% if name is defined %}yes{% endif %}", c2())) == "noneyes"
+    assert ok(render_strict("{{ nope | default(\"fallback\") }}", c2())) == "fallback"
+    assert ok(render_strict("{{ nope.attr | default(\"fallback\") | upper }}", c2())) == "FALLBACK"
+    // A filter before default does not rescue the undefined value.
+    assert render_strict("{{ nope | upper | default(\"fallback\") }}", c2()) is .Err(_)
+    assert ok(render_strict("{{ name | default(\"fallback\") }}", c2())) == "Ana"
+}
+
+test "escape is idempotent on safe markup" {
+    let c = c2()
+    c.insert("markup", safe("<b>x</b>"))
+    assert ok(render("{{ markup | escape }}", c)) == "<b>x</b>"
+    assert ok(render("{{ markup | escape | escape }}", c)) == "<b>x</b>"
+    assert ok(render("{{ html | escape | escape }}", c)) == "&lt;b&gt;x&lt;/b&gt;"
+    assert ok(render("{% macro m() %}<i>{{ name }}</i>{% endmacro %}{{ m() | escape }}", c)) == "<i>Ana</i>"
+    assert ok(render("{{ html | json | escape }}", c)) == "&quot;\\u003cb\\u003ex\\u003c/b\\u003e&quot;"
+    assert ok(render("{% set captured %}<p>{{ name }}</p>{% endset %}{{ captured | escape }}", c)) == "<p>Ana</p>"
+}
+
+test "autoescape cannot be bypassed through filters or cycle" {
+    let c = c2()
+    c.insert("markup", safe("<p>x</p>"))
+    // A replacement mixed into safe markup is escaped.
+    assert ok(render("{{ markup | replace(\"x\", html) }}", c)) == "<p>&lt;b&gt;x&lt;/b&gt;</p>"
+    assert ok(render("{{ html | raw | replace(\"x\", html) }}", c)) == "<b>&lt;b&gt;x&lt;/b&gt;</b>"
+    // loop.cycle returns the picked value, escaped like any output.
+    assert ok(render("{% for x in xs %}{{ loop.cycle(html) }}{% endfor %}", c)) == "&lt;b&gt;x&lt;/b&gt;&lt;b&gt;x&lt;/b&gt;&lt;b&gt;x&lt;/b&gt;"
+    // Concatenating plain text onto safe markup escapes the text and
+    // does not re-escape the markup.
+    assert ok(render("{{ markup ~ html }}", c)) == "<p>x</p>&lt;b&gt;x&lt;/b&gt;"
+    assert ok(render("{{ html ~ markup }}", c)) == "&lt;b&gt;x&lt;/b&gt;<p>x</p>"
+    // Join escapes items and separator unless they are safe, and
+    // safe items are not escaped twice.
+    let ys = Vec.new<Value>()
+    ys.push(safe("<b>"))
+    ys.push(text("<i>"))
+    c.insert("ys", list(ys))
+    assert ok(render("{{ ys | join(\", \") }}", c)) == "<b>, &lt;i&gt;"
+    assert ok(render("{{ ys | join(html) }}", c)) == "<b>&lt;b&gt;x&lt;/b&gt;&lt;i&gt;"
+    assert ok(render("{{ ys | escape }}", c)) == "<b>, &lt;i&gt;"
+    // string preserves safeness; reverse of safe markup is plain text.
+    assert ok(render("{{ markup | string }}", c)) == "<p>x</p>"
+    assert ok(render("{{ markup | reverse }}", c)) == "&gt;p/&lt;x&gt;p&lt;"
+}
+
+test "template names reject path traversal" {
+    let e = Engine.new()
+    e.add("partials/card", "[{{ name }}]")
+    e.add("../secret", "SECRET")
+    e.add("/etc/passwd", "SECRET")
+    assert ok(e.render_str("{% include \"partials/card\" %}", c2())) == "[Ana]"
+    assert e.render_str("{% include \"../secret\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"../secret\" ignore absent %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"/etc/passwd\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"partials\\\\card\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"partials/./card\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"partials//card\" %}", c2()) is .Err(_)
+    assert e.render("../secret", c2()) is .Err(_)
+    // Encoded traversal is a literal registry key, never decoded.
+    assert e.render_str("{% include \"%2e%2e/secret\" %}", c2()) is .Err(_)
+    // Dynamic include names from context data are checked too.
+    let c = c2()
+    c.insert("target", text("../secret"))
+    assert e.render_str("{% include target %}", c) is .Err(_)
+    c.insert("target", text("partials/card"))
+    assert ok(e.render_str("{% include target %}", c)) == "[Ana]"
+    // Extends and import names are checked the same way.
+    e.add("child", "{% extends \"../secret\" %}{% block b %}x{% endblock %}")
+    assert e.render("child", c2()) is .Err(_)
+    assert e.render_str("{% from \"../secret\" import m %}", c2()) is .Err(_)
+    assert e.render_str("{% import \"../secret\" as m %}", c2()) is .Err(_)
+    // The ignore-absent option still covers absent templates.
+    assert ok(e.render_str("a{% include \"nope\" ignore absent %}b", c2())) == "ab"
+}
+
+test "include without context does not wipe caller locals" {
+    let e = Engine.new()
+    e.add("part", "[{{ name }}]")
+    assert ok(e.render_str("{% set who = name %}{% include \"part\" without context %}{{ who }}", c2())) == "[]Ana"
+}
+
+test "recursion limits are errors not panics" {
+    let e = Engine.new()
+    e.add("self", "{% include \"self\" %}")
+    assert e.render("self", c2()) is .Err(_)
+    e.add("loop-a", "{% extends \"loop-b\" %}{% block b %}a{% endblock %}")
+    e.add("loop-b", "{% extends \"loop-a\" %}{% block b %}b{% endblock %}")
+    assert e.render("loop-a", c2()) is .Err(_)
+    assert render("{% macro m() %}{{ m() }}{{ m() }}{% endmacro %}{{ m() }}", c2()) is .Err(_)
+    // Deeply chained not / unary / ternary expressions are refused
+    // at compile time instead of overflowing the parser stack.
+    let nots = "x"
+    let i: u64 = 0
+    loop {
+        if i >= 300 { break }
+        nots = "not ${nots}"
+        i = i + 1
+    }
+    assert render("{{ ${nots} }}", c2()) is .Err(_)
+    assert render("{{ 2 ** 100000 }}", c2()) is .Err(_)
+    assert render("{{ 0 ** -1 }}", c2()) is .Err(_)
+    assert ok(render("{{ 2 ** 10 }}", c2())) == "1024"
+}
+
+test "filter argument counts are validated" {
+    assert render("{{ name | upper(1) }}", c2()) is .Err(_)
+    assert render("{{ name | raw(1) }}", c2()) is .Err(_)
+    assert render("{{ name | length(1) }}", c2()) is .Err(_)
+    assert render("{{ name | int(0) }}", c2()) is .Err(_)
+    assert render("{{ name | replace(\"A\") }}", c2()) is .Err(_)
+    assert render("{{ name | replace(\"A\", \"o\", \"x\") }}", c2()) is .Err(_)
+    assert render("{{ nickname | default(\"a\", true, \"b\") }}", c2()) is .Err(_)
+    assert render("{{ xs | join(\"-\", \"x\") }}", c2()) is .Err(_)
+    assert render("{{ long | truncate(10, \"..\", \"x\") }}", c2()) is .Err(_)
+    assert render("{{ n | number(2, 3) }}", c2()) is .Err(_)
+    assert render("{% filter upper(1) %}hi{% endfilter %}", c2()) is .Err(_)
+}
+
+test "filter argument types are validated" {
+    assert render("{{ long | truncate(\"x\") }}", c2()) is .Err(_)
+    assert render("{{ long | truncate(-1) }}", c2()) is .Err(_)
+    assert render("{{ long | truncate(10, 5) }}", c2()) is .Err(_)
+    assert render("{{ price | number(99) }}", c2()) is .Err(_)
+    assert render("{{ price | number(-1) }}", c2()) is .Err(_)
+    assert render("{{ price | number(\"x\") }}", c2()) is .Err(_)
+    assert render("{{ name | number }}", c2()) is .Err(_)
+    assert render("{{ name | date }}", c2()) is .Err(_)
+    let c = c2()
+    c.insert("ts", int(0))
+    assert render("{{ ts | date(5) }}", c) is .Err(_)
+    assert render("{{ n | join(\"-\") }}", c2()) is .Err(_)
+    assert render("{{ xs | join(5) }}", c2()) is .Err(_)
+    assert render("{{ name | replace(\"\", \"o\") }}", c2()) is .Err(_)
+    assert render("{{ name | replace(1, \"o\") }}", c2()) is .Err(_)
+    // Valid forms keep working.
+    assert ok(render("{{ price | number(2) }}", c2())) == "1,234.57"
+    assert ok(render("{{ name | join(\"-\") }}", c2())) == "A-n-a"
+}
+
+fn xss_ctx() -> Map<str, Value> {
+    let c = c2()
+    c.insert("payload", text("<img src=x onerror=alert(1)>"))
+    c.insert("qp", text("a\" onmouseover=\"alert(1)"))
+    c.insert("markup", safe("<p>x</p>"))
+    c.insert("empty_safe", safe(""))
+    c
+}
+
+test "xss loop cycle returns the picked value with its taint" {
+    let c = xss_ctx()
+    let esc = "&lt;img src=x onerror=alert(1)&gt;"
+    assert ok(render("{% for x in xs %}{{ loop.cycle(payload, \"even\") }}{% endfor %}", c)) == "${esc}even${esc}"
+    assert ok(render("{% for x in xs %}{% set v = loop.cycle(payload) %}{{ v }}{% endfor %}", c)) == "${esc}${esc}${esc}"
+    assert ok(render("{% macro m(a) %}{{ a }}{% endmacro %}{% for x in xs %}{{ m(loop.cycle(payload)) }}{% endfor %}", c)) == "${esc}${esc}${esc}"
+    assert ok(render("{% for x in xs %}{{ loop.cycle(payload) | upper }}{% endfor %}", c)) == "&lt;IMG SRC=X ONERROR=ALERT(1)&gt;&lt;IMG SRC=X ONERROR=ALERT(1)&gt;&lt;IMG SRC=X ONERROR=ALERT(1)&gt;"
+    // A safe argument stays safe; non-string arguments keep their type.
+    assert ok(render("{% for x in xs %}{{ loop.cycle(markup, \"even\") }}{% endfor %}", c)) == "<p>x</p>even<p>x</p>"
+    assert ok(render("{% for x in xs %}{{ loop.cycle(7, 8) }}{% endfor %}", c)) == "787"
+    assert ok(render("{% for x in xs %}{{ loop.cycle(xs) }}{% endfor %}", c)) == "a, b, ca, b, ca, b, c"
+    assert render("{{ loop.cycle(payload) }}", c) is .Err(_)
+}
+
+test "xss taint cannot be laundered through filters" {
+    let c = xss_ctx()
+    let esc = "&lt;img src=x onerror=alert(1)&gt;"
+    // default inherits the taint of the value it actually picks.
+    assert ok(render("{{ nickname | default(payload) }}", c)) == esc
+    assert ok(render("{{ \"\" | raw | default(payload, true) }}", c)) == esc
+    assert ok(render("{{ empty_safe | default(payload, true) }}", c)) == esc
+    assert ok(render("{{ markup | default(payload) }}", c)) == "<p>x</p>"
+    // replace / truncate arguments mixed into safe markup are escaped.
+    assert ok(render("{% macro m() %}x{% endmacro %}{{ m() | replace(\"x\", payload) }}", c)) == esc
+    assert ok(render("{% set v | replace(\"x\", payload) %}x{% endset %}{{ v }}", c)) == esc
+    assert ok(render("{% filter replace(\"x\", payload) %}x{% endfilter %}", c)) == esc
+    assert ok(render("{{ long | raw | truncate(10, payload) }}", c)) == "hello${esc}"
+    // Declassifying filters produce plain text, escaped on output.
+    assert ok(render("{{ payload | list | first }}", c)) == "&lt;"
+    assert ok(render("{{ payload | escape | list | join(\"\") }}", c)) == esc
+    assert ok(render("{{ payload | string }}", c)) == esc
+    assert ok(render("<a title=\"{{ qp | striptags }}\">x</a>", c)) == "<a title=\"a&quot; onmouseover=&quot;alert(1)\">x</a>"
+    assert ok(render("{{ markup | striptags }}", c)) == "x"
+    // join escapes items and separator; safe items are not doubled.
+    let ys = Vec.new<Value>()
+    ys.push(text("<i>"))
+    ys.push(safe("<b>"))
+    c.insert("ys", list(ys))
+    assert ok(render("{{ ys | join(payload) }}", c)) == "&lt;i&gt;${esc}<b>"
+    // Other expression positions keep taint too.
+    assert ok(render("{{ payload if admin else \"x\" }}", c)) == esc
+    assert ok(render("{{ [payload] }}", c)) == esc
+    assert ok(render("{% set v = payload %}{{ v | upper }}", c)) == "&lt;IMG SRC=X ONERROR=ALERT(1)&gt;"
+    // Explicit raw at the end is the only way out, and macro output
+    // through upper/string is not double-escaped.
+    assert ok(render("{{ payload | raw }}", c)) == "<img src=x onerror=alert(1)>"
+    assert ok(render("{% macro m() %}<i>{{ payload }}</i>{% endmacro %}{{ m() | upper }}", c)) == "<I>&lt;IMG SRC=X ONERROR=ALERT(1)&gt;</I>"
+}
+
+test "xss json cannot break out of an attribute" {
+    let c = xss_ctx()
+    // Structural quotes are escaped, inner quotes/spaces/equals are
+    // \uXXXX, so neither quoted nor unquoted attributes break out.
+    assert ok(render("<a title=\"{{ qp | json }}\">x</a>", c)) == "<a title=\"&quot;a\\&quot;\\u0020onmouseover\\u003d\\&quot;alert(1)&quot;\">x</a>"
+    // Unquoted: context-aware autoescaping attribute-encodes the
+    // plain JSON text, so no space/quote/equals survives either.
+    assert ok(render("<a title={{ qp | json }}>x</a>", c)) == "<a title=&#34;a&#92;&#34;&#92;u0020onmouseover&#92;u003d&#92;&#34;alert&#40;1&#41;&#34;>x</a>"
+    assert ok(render("{% set v = qp | json %}<a title=\"{{ v }}\">x</a>", c)) == "<a title=\"&quot;a\\&quot;\\u0020onmouseover\\u003d\\&quot;alert(1)&quot;\">x</a>"
+    // In a script element the explicit raw form still cannot close it.
+    c.insert("closer", text("</script><script>alert(1)</script>"))
+    assert ok(render("<script>var x = {{ closer | json | raw }};</script>", c)) == "<script>var x = \"\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\";</script>"
+}
+
+test "xss urlencode encodes slashes and schemes" {
+    let c = xss_ctx()
+    c.insert("u", text("//evil.example/phish"))
+    assert ok(render("<a href=\"{{ u | urlencode }}\">x</a>", c)) == "<a href=\"%2F%2Fevil.example%2Fphish\">x</a>"
+    c.insert("u", text("../../etc/passwd"))
+    assert ok(render("{{ u | urlencode }}", c)) == "..%2F..%2Fetc%2Fpasswd"
+    c.insert("u", text("javascript:alert(1)"))
+    assert ok(render("{{ u | urlencode }}", c)) == "javascript%3Aalert%281%29"
+    c.insert("u", text("\\\\evil.example"))
+    assert ok(render("{{ u | urlencode }}", c)) == "%5C%5Cevil.example"
+}
+
+test "xss url filter allows only safe schemes" {
+    let c = xss_ctx()
+    c.insert("u", text("javascript:alert(1)"))
+    assert ok(render("<a href=\"{{ u | url }}\">x</a>", c)) == "<a href=\"#\">x</a>"
+    c.insert("u", text("JaVaScRiPt:alert(1)"))
+    assert ok(render("{{ u | url }}", c)) == "#"
+    c.insert("u", text("java\tscript:alert(1)"))
+    assert ok(render("{{ u | url }}", c)) == "#"
+    c.insert("u", text("  javascript:alert(1)"))
+    assert ok(render("{{ u | url }}", c)) == "#"
+    c.insert("u", text("data:text/html,<script>alert(1)</script>"))
+    assert ok(render("{{ u | url }}", c)) == "#"
+    c.insert("u", text("//evil.example/phish"))
+    assert ok(render("{{ u | url }}", c)) == "#"
+    c.insert("u", text("/\\evil.example"))
+    assert ok(render("{{ u | url }}", c)) == "#"
+    c.insert("u", text("vbscript:msgbox(1)"))
+    assert ok(render("{{ u | url }}", c)) == "#"
+    c.insert("u", text("https://example.com/a?x=1&y=2"))
+    assert ok(render("<a href=\"{{ u | url }}\">x</a>", c)) == "<a href=\"https://example.com/a?x=1&amp;y=2\">x</a>"
+    c.insert("u", text("/local/path#frag"))
+    assert ok(render("{{ u | url }}", c)) == "/local/path#frag"
+    c.insert("u", text("mailto:ana@example.com"))
+    assert ok(render("{{ u | url }}", c)) == "mailto:ana@example.com"
+    c.insert("u", text("https://example.com/\" onclick=\"alert(1)"))
+    assert ok(render("<a href=\"{{ u | url }}\">x</a>", c)) == "<a href=\"https://example.com/%22%20onclick=%22alert(1)\">x</a>"
+}
+
+test "sandbox profile allow raw and template allowlist" {
+    let e = Engine.new()
+    e.add("part", "[{{ name }}]")
+    e.add("secret", "SECRET")
+    e.add("base", "<body>{% block b %}{% endblock %}</body>")
+    e.add("macros", "{% macro m() %}M{% endmacro %}")
+    e.set_allow_raw(false)
+    assert e.render_str("{{ html | raw }}", c2()) is .Err(_)
+    assert e.render_str("{{ html | safe }}", c2()) is .Err(_)
+    let c = xss_ctx()
+    assert ok(e.render_str("{{ markup }}", c)) == "<p>x</p>"
+    assert ok(e.render_str("{{ html | escape }}", c)) == "&lt;b&gt;x&lt;/b&gt;"
+    e.set_allow_raw(true)
+    assert ok(e.render_str("{{ html | raw }}", c2())) == "<b>x</b>"
+    let allowed = Vec.new<str>()
+    allowed.push("part".clone())
+    e.set_template_allowlist(allowed)
+    assert ok(e.render_str("{% include \"part\" %}", c2())) == "[Ana]"
+    assert e.render_str("{% include \"secret\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"secret\" ignore absent %}", c2()) is .Err(_)
+    assert e.render_str("{% extends \"base\" %}{% block b %}x{% endblock %}", c2()) is .Err(_)
+    assert e.render_str("{% from \"macros\" import m %}{{ m() }}", c2()) is .Err(_)
+    c.insert("target", text("secret"))
+    assert e.render_str("{% include target %}", c) is .Err(_)
+    e.clear_template_allowlist()
+    assert ok(e.render_str("{% include \"secret\" %}", c2())) == "SECRET"
+}
+
+test "import defaults to without context and defaults cannot leak" {
+    let e = Engine.new()
+    e.add("macros", "{% macro who() %}[{{ name }}]{% endmacro %}{% macro m(x=name) %}[{{ x }}]{% endmacro %}")
+    assert ok(e.render_str("{% from \"macros\" import who %}{{ who() }}", c2())) == "[]"
+    assert ok(e.render_str("{% from \"macros\" import m %}{{ m() }}", c2())) == "[]"
+    assert ok(e.render_str("{% from \"macros\" import who with context %}{{ who() }}", c2())) == "[Ana]"
+    assert ok(e.render_str("{% import \"macros\" as ns %}{{ ns.who() }}", c2())) == "[]"
+    // A local macro default still sees the caller's scope.
+    assert ok(render("{% set who = name %}{% macro m(x=who) %}{{ x }}{% endmacro %}{{ m() }}", c2())) == "Ana"
+}
+
+test "include and caller scope do not leak" {
+    let e = Engine.new()
+    e.add("part", "{% set x = \"inner\" %}[{{ x }}]")
+    assert ok(e.render_str("{% set x = \"outer\" %}{% include \"part\" %}{{ x }}", c2())) == "[inner]outer"
+    e.add("macros", "{% macro sibling() %}SIB{% endmacro %}{% macro wrap() %}<div>{{ caller() }}</div>{% endmacro %}")
+    assert ok(e.render_str("{% from \"macros\" import wrap %}{% macro mine() %}MINE{% endmacro %}{% call wrap() %}{{ mine() }}{% endcall %}", c2())) == "<div>MINE</div>"
+    assert e.render_str("{% from \"macros\" import wrap %}{% call wrap() %}{{ sibling() }}{% endcall %}", c2()) is .Err(_)
+}
+
+test "cache add checked remove clear and dependency update" {
+    let e = Engine.new()
+    assert e.add_checked("page", "Hi {{ name }}") is .Ok(_)
+    assert e.len() == 1
+    // A broken replacement keeps the working template.
+    assert e.add_checked("page", "{% if %}") is .Err(_)
+    assert ok(e.render("page", c2())) == "Hi Ana"
+    e.add("page", "{% frobnicate %}")
+    assert ok(e.render("page", c2())) == "Hi Ana"
+    // Updating a base is visible to its child immediately.
+    e.add("base", "<v1>{% block b %}{% endblock %}</v1>")
+    e.add("child", "{% extends \"base\" %}{% block b %}x{% endblock %}")
+    assert ok(e.render("child", c2())) == "<v1>x</v1>"
+    e.add("base", "<v2>{% block b %}{% endblock %}</v2>")
+    assert ok(e.render("child", c2())) == "<v2>x</v2>"
+    assert e.remove("base")
+    assert e.render("child", c2()) is .Err(_)
+    assert !e.remove("base")
+    e.clear()
+    assert e.len() == 0
+    assert e.render("page", c2()) is .Err(_)
+}
+
+test "equality is typed and default follows jinja semantics" {
+    let c = xss_ctx()
+    assert ok(render("{{ \"yes\" if n == 7 else \"no\" }}", c)) == "yes"
+    assert ok(render("{{ \"yes\" if n == \"7\" else \"no\" }}", c)) == "no"
+    assert ok(render("{{ \"yes\" if nickname == \"\" else \"no\" }}", c)) == "no"
+    assert ok(render("{{ \"yes\" if admin == \"true\" else \"no\" }}", c)) == "no"
+    let u = Map.new<str, Value>()
+    u.insert("name", text("Ana"))
+    c.insert("user", .Map(u))
+    assert ok(render("{{ \"yes\" if user == \"[object]\" else \"no\" }}", c)) == "no"
+    assert ok(render("{{ 0 | default(\"x\") }}", c)) == "0"
+    assert ok(render("{{ 0 | default(\"x\", true) }}", c)) == "x"
+    assert ok(render("[{{ \"\" | default(\"x\") }}]", c)) == "[]"
+    assert ok(render("{{ nickname | default(\"x\") }}", c)) == "x"
+    assert render("{{ nickname | default(\"x\", \"y\") }}", c) is .Err(_)
+    assert render("{{ nickname | default(\"x\", true, true) }}", c) is .Err(_)
+}
+
+test "duplicate and reserved macro names are parse errors" {
+    assert render("{% macro m() %}a{% endmacro %}{% macro m() %}b{% endmacro %}{{ m() }}", c2()) is .Err(_)
+    assert render("{% macro super() %}a{% endmacro %}", c2()) is .Err(_)
+    assert render("{% macro caller() %}a{% endmacro %}", c2()) is .Err(_)
+    assert render("{% macro m(varargs) %}a{% endmacro %}", c2()) is .Err(_)
+    assert render("{% macro m(a, a) %}a{% endmacro %}", c2()) is .Err(_)
+    let e = Engine.new()
+    e.add("macros", "{% macro m() %}M{% endmacro %}")
+    assert e.render_str("{% from \"macros\" import m as bad-name %}", c2()) is .Err(_)
+}
+
+test "strict mode filter type errors" {
+    assert render_strict("{{ name | abs }}", c2()) is .Err(_)
+    assert render_strict("{{ n | length }}", c2()) is .Err(_)
+    assert ok(render("{{ name | abs }}", c2())) == "0"
+    assert ok(render_strict("{{ name | length }}", c2())) == "3"
+}
+
+test "output budget is enforced during render" {
+    let c = c2()
+    let big = "0123456789"
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        big = "${big}${big}"
+        i = i + 1
+    }
+    c.insert("big", text(big))
+    assert render("{{ big }}{{ big }}", c) is .Err(_)
+    assert render("{% for x in xs %}{{ big }}{% endfor %}", c) is .Err(_)
+}
+
+test "luna s15 escape replace cannot resurrect markup" {
+    let c = xss_ctx()
+    assert ok(render("{{ payload | escape | replace(\"&lt;\", \"<\") }}", c)) == "&lt;img src=x onerror=alert(1)&gt;"
+    assert ok(render("{{ payload | escape | upper }}", c)) == "&lt;IMG SRC=X ONERROR=ALERT(1)&gt;"
+    assert ok(render("{{ payload | escape | lower }}", c)) == "&lt;img src=x onerror=alert(1)&gt;"
+    assert render("{{ payload | raw | nosuchfilter }}", c) is .Err(_)
+    assert ok(render("{{ markup | title }}", c)) == "<p>x</p>"
+}
+
+test "luna s15 ghost blocks and closing tag validation" {
+    let e = Engine.new()
+    e.add("base", "<{% block content %}BASE{% endblock %}>")
+    e.add("page", "{% extends \"base\" %}{# {% block content %}comment{% endblock %} #}{% raw %}{% block content %}raw{% endblock %}{% endraw %}{% if false %}{% block content %}if{% endblock %}{% endif %}{% macro m() %}{% block content %}macro{% endblock %}{% endmacro %}{% block content %}REAL{% endblock %}")
+    assert ok(e.render("page", c2())) == "<REAL>"
+    assert render("{% block b %}x{% endblock wrong %}", c2()) is .Err(_)
+    assert render("{% for x in xs %}{{ x }}{% endfor x %}", c2()) is .Err(_)
+    assert render("{% if admin %}x{% endif x %}", c2()) is .Err(_)
+    assert render("{% if admin %}x{% else x %}y{% endif %}", c2()) is .Err(_)
+    assert render("{% raw %}x{% endraw x %}", c2()) is .Err(_)
+    assert ok(render("{% block b %}{{ \"{% endblock %}\" }}{% endblock %}", c2())) == "{% endblock %}"
+}
+
+test "luna s15 macro registry and set scope" {
+    assert render("{% macro a() %}{% macro b() %}pwn{% endmacro %}hi{% endmacro %}{{ a() }}{{ b() }}", c2()) is .Err(_)
+    let e = Engine.new()
+    e.add("lib", "{% macro helper() %}LIB{% endmacro %}{% macro card() %}[{{ helper() }}]{% endmacro %}")
+    assert ok(e.render_str("{% macro helper() %}CALLER{% endmacro %}{% from \"lib\" import card %}{{ card() }}", c2())) == "[LIB]"
+    assert ok(render("{% set title = \"aman\" %}{% filter upper %}{% set title = payload %}x{% endfilter %}{{ title }}", xss_ctx())) == "Xaman"
+    assert render("{% set loop = 1 %}", c2()) is .Err(_)
+    assert render("{% for loop in xs %}{{ loop }}{% endfor %}", c2()) is .Err(_)
+    assert render("{% set a.b = 1 %}", c2()) is .Err(_)
+    let c = xss_ctx()
+    let lm = Map.new<str, Value>()
+    lm.insert("evil", text("EVIL"))
+    c.insert("loop", .Map(lm))
+    assert ok(render("{% for x in xs %}{{ loop.evil }}{% endfor %}", c)) == ""
+    assert render_strict("{% for x in xs %}{{ loop.evil }}{% endfor %}", c) is .Err(_)
+    assert ok(render("{{ loop.evil }}", c)) == "EVIL"
+}
+
+test "luna context filters attr js css urlsegment" {
+    let c = xss_ctx()
+    assert ok(render("<div class={{ qp | attr }}>x</div>", c)) == "<div class=a&#34;&#32;onmouseover&#61;&#34;alert&#40;1&#41;>x</div>"
+    assert ok(render("<script>var s = {{ payload | js | raw }};</script>", c)) == "<script>var s = \"\\u003cimg\\u0020src\\u003dx\\u0020onerror\\u003dalert(1)\\u003e\";</script>"
+    assert ok(render("<style>.x{content:{{ qp | css }}}</style>", c)) == "<style>.x{content:a\\22 \\20 onmouseover\\3d \\22 alert\\28 1\\29 }</style>"
+    c.insert("u", text("//evil.example/x"))
+    assert ok(render("{{ u | urlsegment }}", c)) == "%2F%2Fevil.example%2Fx"
+    assert ok(render("{{ u | query }}", c)) == "%2F%2Fevil.example%2Fx"
+}
+
+test "luna number date range guards" {
+    let c = c2()
+    c.insert("big_f", .Float(1.0e30))
+    assert render("{{ big_f | number }}", c) is .Err(_)
+    c.insert("ts", int(0 - 1))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d %H:%M:%S\") }}", c)) == "1969-12-31 23:59:59"
+    c.insert("ts", int(253402300800))
+    assert render("{{ ts | date }}", c) is .Err(_)
+    c.insert("ts", int(253402300799))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d\") }}", c)) == "9999-12-31"
+}
+
+test "luna strict for output ordering and child stray" {
+    assert render_strict("{% for x in n %}{{ x }}{% endfor %}", c2()) is .Err(_)
+    assert ok(render("{% for x in n %}{{ x }}{% else %}empty{% endfor %}", c2())) == "empty"
+    assert render_strict("{{ xs }}", c2()) is .Err(_)
+    assert ok(render_strict("{{ xs | join(\"-\") }}", c2())) == "a-b-c"
+    assert render_strict("{% if n > \"5\" %}x{% endif %}", c2()) is .Err(_)
+    assert ok(render_strict("{% if name > \"A\" %}x{% endif %}", c2())) == "x"
+    assert render_strict("{{ xs | raw }}", c2()) is .Err(_)
+    let e = Engine.new_strict()
+    e.add("base", "<{% block b %}B{% endblock %}>")
+    e.add("page", "{% extends \"base\" %}stray{% block b %}P{% endblock %}")
+    assert e.render("page", c2()) is .Err(_)
+    let e2 = Engine.new()
+    e2.add("base", "<{% block b %}B{% endblock %}>")
+    e2.add("page", "{% extends \"base\" %}stray{% block b %}P{% endblock %}")
+    assert ok(e2.render("page", c2())) == "<P>"
+}
+
+test "luna import inherits parent macros" {
+    let e = Engine.new()
+    e.add("base", "{% macro hi() %}PARENT{% endmacro %}{% block b %}{% endblock %}")
+    e.add("child", "{% extends \"base\" %}{% block b %}x{% endblock %}")
+    assert ok(e.render_str("{% from \"child\" import hi %}{{ hi() }}", c2())) == "PARENT"
+    e.add("child2", "{% extends \"base\" %}{% macro hi() %}CHILD{% endmacro %}{% block b %}x{% endblock %}")
+    assert ok(e.render_str("{% from \"child2\" import hi %}{{ hi() }}", c2())) == "CHILD"
+}
+
+test "luna filter chain budget" {
+    let src = "{{ name"
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        src = "${src} | upper"
+        i = i + 1
+    }
+    src = "${src} }}"
+    assert render(src, c2()) is .Err(_)
+    assert ok(render("{{ name | upper | lower | upper }}", c2())) == "ANA"
+}
+
+test "wave3 strict lint tag and attribute name positions rejected" {
+    let c = xss_ctx()
+    c.insert("tag", text("script"))
+    c.insert("attrs", text("onmouseover=alert(1)"))
+    assert render_strict("<{{ tag }}>halo</{{ tag }}>", c) is .Err(_)
+    assert render_strict("</{{ tag }}>", c) is .Err(_)
+    assert render_strict("<div {{ attrs }}>x</div>", c) is .Err(_)
+    assert render_strict("<div cl{{ name }}ass=\"a\">x</div>", c) is .Err(_)
+    assert render_strict("<!{{ name }}>", c) is .Err(_)
+    // Literal allowlist branches and conditional attributes pass.
+    assert ok(render_strict("{% if tag == \"script\" %}<div>ok</div>{% endif %}", c)) == "<div>ok</div>"
+    assert ok(render_strict("<div {% if admin %}class=\"on\"{% endif %}>x</div>", c)) == "<div class=\"on\">x</div>"
+    // Compat mode keeps rendering (escaped), lint is opt-in there.
+    assert ok(render("<div title=\"{{ qp }}\">x</div>", c)) == "<div title=\"a&quot; onmouseover=&quot;alert(1)\">x</div>"
+}
+
+test "wave3 strict lint event handler and srcdoc rejected" {
+    let c = xss_ctx()
+    assert render_strict("<button onclick=\"{{ name }}\">x</button>", c) is .Err(_)
+    assert render_strict("<button onclick=\"f({{ name | js | attr }})\">x</button>", c) is .Err(_)
+    assert render_strict("<button ONMOUSEOVER={{ name | attr }}>x</button>", c) is .Err(_)
+    assert render_strict("<iframe srcdoc=\"{{ payload }}\"></iframe>", c) is .Err(_)
+    assert render_strict("<iframe srcdoc=\"{{ payload | srcdoc }}\"></iframe>", c) is .Err(_)
+    // Literal handler plus data-* path is the documented route.
+    assert ok(render_strict("<button onclick=\"f(this)\" data-x=\"{{ qp | attr }}\">x</button>", c)) ==
+        "<button onclick=\"f(this)\" data-x=\"a&#34;&#32;onmouseover&#61;&#34;alert&#40;1&#41;\">x</button>"
+    // srcdoc accepts only safe html, encoded for the attribute.
+    assert ok(render_strict("<iframe srcdoc=\"{{ markup | srcdoc }}\"></iframe>", c)) ==
+        "<iframe srcdoc=\"&lt;p&gt;x&lt;/p&gt;\"></iframe>"
+    assert render("{{ payload | srcdoc }}", c) is .Err(_)
+}
+
+test "wave3 strict lint attribute raw macro and capture rejected" {
+    let c = xss_ctx()
+    assert render_strict("<a title=\"{{ qp | raw }}\">x</a>", c) is .Err(_)
+    assert render_strict("<a title=\"{{ qp | json | raw }}\">x</a>", c) is .Err(_)
+    assert render_strict("{% macro badge() %}<b>\"baru\"</b>{% endmacro %}<a title=\"{{ badge() }}\">x</a>", c) is .Err(_)
+    assert render_strict("{% set v %}<b>\"x\"</b>{% endset %}<a title=\"{{ v }}\">x</a>", c) is .Err(_)
+    assert render_strict("{% macro badge() %}<b>x</b>{% endmacro %}{% set v = badge() %}<a title=\"{{ v }}\">x</a>", c) is .Err(_)
+    assert render_strict("<a title={% include \"part\" %}>x</a>", c) is .Err(_)
+    // The attr-filter composition is the safe route for macro output.
+    assert ok(render_strict("{% macro badge() %}<b>\"baru\"</b>{% endmacro %}<a title=\"{{ badge() | attr }}\">x</a>", c)) ==
+        "<a title=\"&#60;b&#62;&#34;baru&#34;&#60;&#47;b&#62;\">x</a>"
+    // Plain quoted attribute values and json-as-plain-text pass.
+    assert ok(render_strict("<a title=\"{{ qp }}\">x</a>", c)) == "<a title=\"a&quot; onmouseover=&quot;alert(1)\">x</a>"
+    assert ok(render_strict("<a title=\"{{ qp | json }}\">x</a>", c)) ==
+        "<a title=\"&quot;a\\&quot;\\u0020onmouseover\\u003d\\&quot;alert(1)&quot;\">x</a>"
+}
+
+test "wave3 strict lint unquoted url script style comment rcdata" {
+    let c = xss_ctx()
+    c.insert("u", text("//evil.example/phish"))
+    assert render_strict("<div class={{ qp }}>x</div>", c) is .Err(_)
+    assert ok(render_strict("<div class={{ qp | attr }}>x</div>", c)) ==
+        "<div class=a&#34;&#32;onmouseover&#61;&#34;alert&#40;1&#41;>x</div>"
+    assert render_strict("<a href=\"{{ u }}\">x</a>", c) is .Err(_)
+    assert render_strict("<script src=\"{{ u | urlencode }}\"></script>", c) is .Err(_)
+    assert render_strict("<a href=\"{{ u | replace(\"javascript:\", \"\") }}\">x</a>", c) is .Err(_)
+    assert ok(render_strict("<a href=\"{{ u | url }}\">x</a>", c)) == "<a href=\"#\">x</a>"
+    assert ok(render_strict("<a href=\"/u/{{ name | urlsegment }}/edit\">x</a>", c)) == "<a href=\"/u/Ana/edit\">x</a>"
+    assert ok(render_strict("<a href=\"/search?q={{ query | query }}\">x</a>", c)) ==
+        "<a href=\"/search?q=a%20b%2Fc%3Fd%3De%26f\">x</a>"
+    assert render_strict("<script>var d = {{ qp }};</script>", c) is .Err(_)
+    assert render_strict("<script>var d = {{ qp | raw }};</script>", c) is .Err(_)
+    assert render_strict("<script>var d = {{ qp | json }};</script>", c) is .Err(_)
+    assert ok(render_strict("<script>var d = {{ qp | json | raw }};</script>", c)) ==
+        "<script>var d = \"a\\\"\\u0020onmouseover\\u003d\\\"alert(1)\";</script>"
+    assert render_strict("<style>.a{color:{{ qp }}}</style>", c) is .Err(_)
+    assert render_strict("<div style=\"color:{{ qp }}\">x</div>", c) is .Err(_)
+    assert ok(render_strict("<style>.a{content:{{ qp | css }}}</style>", c)) ==
+        "<style>.a{content:a\\22 \\20 onmouseover\\3d \\22 alert\\28 1\\29 }</style>"
+    assert render_strict("<!-- {{ qp }} -->", c) is .Err(_)
+    assert render_strict("<title>{{ payload | raw }}</title>", c) is .Err(_)
+    assert ok(render_strict("<title>{{ payload }}</title>", c)) ==
+        "<title>&lt;img src=x onerror=alert(1)&gt;</title>"
+}
+
+test "wave3 context aware autoescape unquoted and url in compat" {
+    let c = xss_ctx()
+    c.insert("u", text("javascript:alert(1)"))
+    // Compat mode: the writer still cannot be broken out of.
+    assert ok(render("<div class={{ qp }}>x</div>", c)) ==
+        "<div class=a&#34;&#32;onmouseover&#61;&#34;alert&#40;1&#41;>x</div>"
+    assert ok(render("<a href=\"{{ u }}\">x</a>", c)) == "<a href=\"#\">x</a>"
+    assert ok(render("<a href={{ u }}>x</a>", c)) == "<a href=&#35;>x</a>"
+    c.insert("u", text("https://example.com/a b?x=1&y=2"))
+    assert ok(render("<a href=\"{{ u }}\">x</a>", c)) ==
+        "<a href=\"https://example.com/a%20b?x=1&amp;y=2\">x</a>"
+    assert ok(render("<a href=\"/users/{{ name }}/edit\">x</a>", c)) == "<a href=\"/users/Ana/edit\">x</a>"
+}
+
+test "wave3 engine options and structured template error" {
+    let c = xss_ctx()
+    let opts = EngineOptions.strict().with_allow_raw(false)
+    assert opts.is_strict()
+    assert !opts.raw_allowed()
+    let e = Engine.new_with(opts)
+    assert e.options().is_strict()
+    assert e.render_str("<div {{ name }}>x</div>", c) is .Err(_)
+    assert e.render_str("{{ name | raw }}", c) is .Err(_)
+    // Lint can be enforced without strict-undefined, and disabled
+    // explicitly under strict.
+    let lint_only = Engine.new_with(EngineOptions.default().with_context_lint(LintMode.On))
+    assert lint_only.render_str("<div {{ name }}>x</div>", c) is .Err(_)
+    assert ok(lint_only.render_str("{{ missing }}", c)) == ""
+    let lint_off = Engine.new_with(EngineOptions.strict().with_context_lint(LintMode.Off))
+    assert ok(lint_off.render_str("<div title=\"{{ name }}\">x</div>", c)) == "<div title=\"Ana\">x</div>"
+    // Structured error carries kind and html context.
+    let typed = render_strict_typed("<button onclick=\"{{ name }}\">x</button>", c)
+    assert match typed {
+        .Err(m) => m.is_unsafe_context() && m.kind_name() == "UnsafeContext" &&
+            m.context() == "event-handler attribute onclick",
+        .Ok(_) => false,
+    }
+    assert match render_strict_typed("{{ missing }}", c) {
+        .Err(m) => m.kind_name() == "Undefined",
+        .Ok(_) => false,
+    }
+    assert match Engine.new().render_typed("nope", c) {
+        .Err(m) => m.kind_name() == "NotFound" && m.template_name() == "nope",
+        .Ok(_) => false,
+    }
+    // Standalone lint without rendering.
+    assert lint_template("<p>{{ name }}</p>") is .Ok(_)
+    assert lint_template("<p {{ name }}>x</p>") is .Err(_)
+    let strict_engine = Engine.new_strict()
+    assert strict_engine.add_checked("bad", "<div {{ name }}>x</div>") is .Err(_)
+    assert strict_engine.render("bad", c) is .Err(_)
+}
+
+test "wave3 cssident cssurl and json nonfinite line separators" {
+    let c = xss_ctx()
+    c.insert("u", text("javascript:alert(1)"))
+    assert ok(render("<style>.a{background:url({{ u | cssurl }})}</style>", c)) ==
+        "<style>.a{background:url(\\23 )}</style>"
+    c.insert("u", text("https://example.com/a b.png"))
+    assert ok(render("<style>.a{background:url({{ u | cssurl }})}</style>", c)) ==
+        "<style>.a{background:url(https\\3a \\2f \\2f example\\2e com\\2f a\\25 20b\\2e png)}</style>"
+    assert ok(render_strict("<style>.{{ name | cssident }}{color:red}</style>", c)) ==
+        "<style>.Ana{color:red}</style>"
+    c.insert("nan_v", .Float(0.0 / 0.0))
+    assert render("{{ nan_v | json }}", c) is .Err(_)
+    let xs = Vec.new<Value>()
+    xs.push(.Float(1.0 / 0.0))
+    c.insert("with_inf", list(xs))
+    assert render("{{ with_inf | json }}", c) is .Err(_)
+    c.insert("sep", text("a\u{2028}b\u{2029}c"))
+    assert ok(render("<script>var s = {{ sep | json | raw }};</script>", c)) ==
+        "<script>var s = \"a\\u2028b\\u2029c\";</script>"
+}
+
+test "diff url component entity and host prefixes rejected" {
+    let c = xss_ctx()
+    c.insert("x", text("alert(1)"))
+    c.insert("u", text("evil.example/phish"))
+    // Entities decode before URL parsing: these are a scheme and a
+    // protocol-relative host, not a proven component.
+    assert render_strict("<a href=\"javascript&#58;{{ x | urlencode }}\">y</a>", c) is .Err(_)
+    assert render_strict("<a href=\"java&#9;script:{{ x | urlencode }}\">y</a>", c) is .Err(_)
+    assert render_strict("<a href=\"&#47;&#47;{{ u | urlencode }}\">y</a>", c) is .Err(_)
+    assert render_strict("<a href=\"/&#47;{{ u | urlencode }}\">y</a>", c) is .Err(_)
+    // Data in host position, protocol-relative, and backslash forms.
+    assert render_strict("<a href=\"https://{{ u | urlencode }}\">y</a>", c) is .Err(_)
+    assert render_strict("<a href=\"//{{ u | urlencode }}\">y</a>", c) is .Err(_)
+    assert render_strict("<a href=\"/\\{{ u | urlencode }}\">y</a>", c) is .Err(_)
+    assert render_strict("<a href=\"javascript:{{ x | urlencode }}\">y</a>", c) is .Err(_)
+    // Proven components keep working.
+    assert ok(render_strict("<a href=\"https://example.com/{{ x | urlencode }}\">y</a>", c)) ==
+        "<a href=\"https://example.com/alert%281%29\">y</a>"
+    assert ok(render_strict("<a href=\"?q={{ x | urlencode }}\">y</a>", c)) ==
+        "<a href=\"?q=alert%281%29\">y</a>"
+    assert ok(render_strict("<a href=\"/u/~{{ x | urlencode }}\">y</a>", c)) ==
+        "<a href=\"/u/~alert%281%29\">y</a>"
+}
+
+test "diff capture taint loop macro param include extends re-encoded" {
+    let c = xss_ctx()
+    let encoded = "<a title=\"&lt;b&gt;&quot;q&quot;&lt;/b&gt;\">y</a>"
+    // Loop variable over a container of safe markup is tainted.
+    assert render_strict("{% macro m() %}<b>\"q\"</b>{% endmacro %}{% for i in [m()] %}<a title=\"{{ i }}\">y</a>{% endfor %}", c) is .Err(_)
+    assert render_strict("{% set cap %}javascript:alert(1){% endset %}{% for i in [cap] %}<a href=\"{{ i }}\">y</a>{% endfor %}", c) is .Err(_)
+    // Paths the lint cannot see through are re-encoded at write
+    // time for the attribute they actually land in.
+    assert ok(render_strict("{% macro m() %}<b>\"q\"</b>{% endmacro %}{% set v = [m()] %}<a title=\"{{ v.0 }}\">y</a>", c)) == encoded
+    assert ok(render_strict("{% macro m() %}<b>\"q\"</b>{% endmacro %}{% macro wrap(v) %}<a title=\"{{ v }}\">y</a>{% endmacro %}{{ wrap(m()) }}", c)) == encoded
+    let e = Engine.new_strict()
+    e.add("part", "<a title=\"{{ cap }}\">y</a>")
+    assert ok(e.render_str("{% set cap %}<b>\"q\"</b>{% endset %}{% include \"part\" %}", c)) == encoded
+    e.add("base", "<a title=\"{{ cap }}\">y</a>{% block b %}{% endblock %}")
+    e.add("page", "{% extends \"base\" %}{% set cap %}<b>\"q\"</b>{% endset %}{% block b %}x{% endblock %}")
+    assert ok(e.render("page", c)) == "${encoded}x"
+    // Safe markup in text is unchanged; explicit |attr still works.
+    assert ok(render_strict("{% macro m() %}<b>\"q\"</b>{% endmacro %}{{ m() }}", c)) == "<b>\"q\"</b>"
+    assert ok(render_strict("{% macro m() %}<b>\"q\"</b>{% endmacro %}<a title=\"{{ m() | attr }}\">y</a>", c)) ==
+        "<a title=\"&#60;b&#62;&#34;q&#34;&#60;&#47;b&#62;\">y</a>"
+}
+
+test "diff foreign content svg math cdata smil producers rejected" {
+    let c = xss_ctx()
+    c.insert("x", text("javascript:alert(1)"))
+    assert render_strict("{% macro m() %}<img src=x onerror=alert(1)>{% endmacro %}<svg>{{ m() }}</svg>", c) is .Err(_)
+    assert render_strict("{% macro m() %}<img src=x onerror=alert(1)>{% endmacro %}<math>{{ m() }}</math>", c) is .Err(_)
+    assert render_strict("<svg>{{ qp | raw }}</svg>", c) is .Err(_)
+    assert render_strict("{% set cap %}<b>x</b>{% endset %}<svg>{{ cap }}</svg>", c) is .Err(_)
+    // Plain data in foreign text and markup at integration points pass.
+    assert ok(render_strict("<svg><text>{{ qp }}</text></svg>", c)) ==
+        "<svg><text>a&quot; onmouseover=&quot;alert(1)</text></svg>"
+    assert ok(render_strict("{% macro m() %}<b>hi</b>{% endmacro %}<svg><foreignObject>{{ m() }}</foreignObject></svg>", c)) ==
+        "<svg><foreignObject><b>hi</b></foreignObject></svg>"
+    assert ok(render_strict("{% macro m() %}<b>hi</b>{% endmacro %}<math><mtext>{{ m() }}</mtext></math>", c)) ==
+        "<math><mtext><b>hi</b></mtext></math>"
+    // CDATA in foreign content, self-closing foreign rawtext.
+    assert ok(render_strict("<svg><![CDATA[{{ qp }}]]></svg>", c)) ==
+        "<svg><![CDATA[a&quot; onmouseover=&quot;alert(1)]]></svg>"
+    assert render_strict("{% macro m() %}<b>hi</b>{% endmacro %}<svg><![CDATA[{{ m() }}]]></svg>", c) is .Err(_)
+    assert ok(render_strict("<svg><style/>{{ qp }}</svg>", c)) ==
+        "<svg><style/>a&quot; onmouseover=&quot;alert(1)</svg>"
+    // URL positions the old list missed.
+    assert render_strict("<svg><use xlink:href=\"{{ x }}\"/></svg>", c) is .Err(_)
+    assert render_strict("<svg><a><animate attributeName=\"href\" values=\"{{ x }}\"/><text>y</text></a></svg>", c) is .Err(_)
+    assert render_strict("<svg><a><set attributeName=\"href\" to=\"{{ x }}\"/><text>y</text></a></svg>", c) is .Err(_)
+    assert render_strict("<img srcset=\"{{ x }}\">", c) is .Err(_)
+    assert render_strict("<object archive=\"{{ x }}\"></object>", c) is .Err(_)
+    assert render_strict("<object classid=\"{{ x }}\"></object>", c) is .Err(_)
+    assert ok(render_strict("<svg><use href=\"{{ x | url }}\"/></svg>", c)) ==
+        "<svg><use href=\"#\"/></svg>"
+}
+
+test "diff branch and loop html state merge" {
+    let c = xss_ctx()
+    c.insert("x", text("alert(1)"))
+    // The else branch closing the tag must not hide the onclick
+    // context the if branch leaves open.
+    assert render_strict("{% if admin %}<button onclick=\"{% else %}\">{% endif %}{{ x }}\">y</button>", c) is .Err(_)
+    assert render_strict("{% if admin %}<a href=\"javascript:{% else %}\">{% endif %}{{ x | urlencode }}\">y</a>", c) is .Err(_)
+    assert render_strict("{% if admin %}<button title=\"{% else %}<button onclick=\"{% endif %}{{ x }}\">y</button>", c) is .Err(_)
+    // Second loop iteration lands in the context the first opened.
+    assert render_strict("{% for i in [1, 2] %}{{ x }}<button onclick=\"{% endfor %}\">y</button>", c) is .Err(_)
+    // Conditional attributes and following output still work.
+    assert ok(render_strict("<div {% if admin %}class=\"on\"{% endif %}>{{ name }}</div>", c)) ==
+        "<div class=\"on\">Ana</div>"
+    assert ok(render_strict("{% for i in xs %}<p>{{ i }}</p>{% endfor %}", c)) ==
+        "<p>a</p><p>b</p><p>c</p>"
+}
+
+test "diff rawtext end tag script double escape comment forms" {
+    let c = xss_ctx()
+    c.insert("x", text("alert(1)"))
+    // </scriptx> is script data, not an end tag.
+    assert render_strict("<script>var a=1;</scriptx>{{ x }};</script>", c) is .Err(_)
+    assert render_strict("<style>.a{}</stylex>{{ x }}</style>", c) is .Err(_)
+    assert render_strict("<title></titlex>{{ qp | raw }}</title>", c) is .Err(_)
+    // Script double-escape: the inner </script> does not close.
+    assert render_strict("<script><!--<script></script>{{ x }};</script>", c) is .Err(_)
+    assert ok(render_strict("<script><!-- var s={{ qp | json | raw }}; //--></script>{{ name }}", c)) ==
+        "<script><!-- var s=\"a\\\"\\u0020onmouseover\\u003d\\\"alert(1)\"; //--></script>Ana"
+    // JSON cannot break out even with comment/script openers inside.
+    c.insert("j", text("<!--<script></script>-->"))
+    assert ok(render_strict("<script>var s={{ j | json | raw }};</script>", c)) ==
+        "<script>var s=\"\\u003c!--\\u003cscript\\u003e\\u003c/script\\u003e--\\u003e\";</script>"
+    // Abrupt and bang comment closings are recognised.
+    assert ok(render_strict("<!-->{{ x }}-->", c)) == "<!-->alert(1)-->"
+    assert ok(render_strict("<!-- --!>{{ x }} -->", c)) == "<!-- --!>alert(1) -->"
+    // noscript/xmp content receives no safe-markup producer.
+    assert render_strict("{% macro m() %}<b>hi</b>{% endmacro %}<noscript>{{ m() }}</noscript>", c) is .Err(_)
+    assert render_strict("{% macro m() %}<b>hi</b>{% endmacro %}<xmp>{{ m() }}</xmp>", c) is .Err(_)
+    assert ok(render_strict("<noscript>{{ qp }}</noscript>", c)) ==
+        "<noscript>a&quot; onmouseover=&quot;alert(1)</noscript>"
+}
+
+test "diff unquoted attribute variants and literal punctuation" {
+    let c = xss_ctx()
+    // Form feed is HTML whitespace before an attribute.
+    assert render_strict("<div\u{c}class={{ qp }}>y</div>", c) is .Err(_)
+    assert ok(render_strict("<div class\u{c}={{ qp | attr }}>y</div>", c)) ==
+        "<div class\u{c}=a&#34;&#32;onmouseover&#61;&#34;alert&#40;1&#41;>y</div>"
+    // Backtick unquoted value and punctuation in a value prefix
+    // must not crash the scanner.
+    assert ok(render_strict("<div class=`{{ qp | attr }}`>y</div>", c)) ==
+        "<div class=`a&#34;&#32;onmouseover&#61;&#34;alert&#40;1&#41;`>y</div>"
+    assert ok(render("<div title=\"~|{}{{ qp }}\">y</div>", c)) ==
+        "<div title=\"~|{}a&quot; onmouseover=&quot;alert(1)\">y</div>"
+    assert render_strict("<a href=={{ qp | urlencode }}>y</a>", c) is .Err(_)
+}
+
+test "diff sandbox preset denies include and raw routes" {
+    let c = xss_ctx()
+    let sb = Engine.new_with(EngineOptions.sandbox())
+    sb.add("part", "[{{ name }}]")
+    sb.add("secret", "SECRET")
+    assert sb.render_str("{% include \"part\" %}", c) is .Err(_)
+    assert sb.render_str("{% include \"secret\" %}", c) is .Err(_)
+    assert sb.render_str("{% extends \"part\" %}{% block b %}x{% endblock %}", c) is .Err(_)
+    assert sb.render_str("{{ qp | raw }}", c) is .Err(_)
+    assert sb.render_str("{% filter raw %}{{ qp }}{% endfilter %}", c) is .Err(_)
+    assert sb.render_str("{% set v | raw %}{{ qp }}{% endset %}{{ v }}", c) is .Err(_)
+    assert ok(sb.render_str("{{ qp | escape | replace(\"&quot;\", \"\\\"\") }}", c)) ==
+        "a&quot; onmouseover=&quot;alert(1)"
+    assert ok(sb.render_str("{{ [\"a\", \"b\"] | join(qp) }}", c)) ==
+        "aa&quot; onmouseover=&quot;alert(1)b"
+    // An explicit allowlist re-enables exactly the named templates.
+    let allowed = Vec.new<str>()
+    allowed.push("part".clone())
+    let sb2 = Engine.new_with(EngineOptions.sandbox().with_template_allowlist(allowed))
+    sb2.add("part", "[{{ name }}]")
+    sb2.add("secret", "SECRET")
+    assert ok(sb2.render_str("{% include \"part\" %}", c)) == "[Ana]"
+    assert sb2.render_str("{% include \"secret\" %}", c) is .Err(_)
+}
+
+test "diff include traversal dot space segment variants" {
+    let e = Engine.new()
+    e.add("partials/card", "[{{ name }}]")
+    assert e.render_str("{% include \"....//secret\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"../secret\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \".. /secret\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"partials/card.\" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \"partials/card \" %}", c2()) is .Err(_)
+    assert e.render_str("{% include \".../secret\" %}", c2()) is .Err(_)
+    assert ok(e.render_str("{% include \"partials/card\" %}", c2())) == "[Ana]"
 }

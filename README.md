@@ -4,7 +4,6 @@
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.28-crimson?style=flat-square&labelColor=0d1117" alt="Blood 0.0.28"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7ee787?style=flat-square&labelColor=0d1117" alt="MIT license"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-79c0ff?style=flat-square&labelColor=0d1117" alt="Changelog"></a>
-  <a href="https://github.com/0xLulzSec/bloodstack"><img src="https://img.shields.io/badge/part%20of-Bloodstack-f0883e?style=flat-square&labelColor=0d1117" alt="Part of Bloodstack"></a>
 </p>
 
 A Jinja-style template engine in **pure Blood Lang**: autoescaping HTML by
@@ -13,14 +12,18 @@ filters. No FFI, no dependencies — one Blood package, one binary.
 
 Templates compile once on `Engine.add` into a node tree with pre-parsed
 expressions and pre-parsed filters. Rendering a cached template walks the
-tree and writes into one growable buffer; variable lookup borrows values
-instead of cloning them, loop state is a small stack rather than a map
-built per iteration, and locals are pushed and popped in place.
+tree and writes into one growable buffer, borrowing instead of cloning
+wherever a value is only read: the host context is never deep-cloned per
+render, a `for` loop over a context list borrows the list and binds its
+variable by index (no clone of the list or of each item), and path
+output, conditions, `is defined` and `|length` read the value in place.
+On the canonical 50-user inheritance/loop benchmark that is 50 heap
+allocations per cached render, down from 1,308.
 
 ## Install
 
 ```bash
-blood pkg add github:0xLulzSec/bloodstack-template@v0.3.0 --name bloodstack_template
+blood pkg add github:0xLulzSec/bloodstack-template@v0.4.0 --name bloodstack_template
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
@@ -63,8 +66,41 @@ Context is a `Map<str, Value>`. Build values with the helpers:
 | `safe("<b>x</b>")` / `.Safe(s)` | markup already escaped; never re-escaped |
 | `.Float(1.5)`, `.Null` | float / null |
 
-Nested access uses dot paths: `{{ user.name }}`, `{{ items.0 }}`. A name
-that is not in the context renders as empty text.
+Nested access uses dot paths: `{{ user.name }}`, `{{ items.0 }}`.
+
+### Strict mode (opt-in)
+
+The **default engine is lenient**: a name that is not in the context
+renders as empty text, is falsy, and iterates as empty. Strict mode
+is opt-in per engine:
+
+```blood
+let e = bloodstack_template.Engine.new_strict()
+// or: let e = bloodstack_template.Engine.new(); e.set_strict(true)
+// or one-off: bloodstack_template.render_strict(source, context)
+```
+
+In strict mode an undefined variable, attribute, index, or loop
+field is a render error everywhere it is used — output, conditions,
+loops, `{% set %}`, arithmetic, filter input, and an omitted
+required macro or caller argument. Two forms keep working by
+design: `is defined` / `is not defined`, and the `default` filter
+applied directly to the undefined path
+(`{{ nickname | default("none") }}`). An unknown filter is an
+error in both modes.
+
+Strict mode also enforces the HTML context lint described under
+"Output and autoescaping": output in a tag-name, attribute-name, or
+event-handler position, `|raw`/macro/captured markup in an
+attribute, a plain value in an unquoted or URL attribute, and
+non-JSON output in `<script>` (and the `<style>`/comment/RCDATA/
+srcdoc equivalents) are `UnsafeContext` errors. All engine switches
+can be set declaratively with `EngineOptions`
+(`Engine.new_with(options)`, presets `EngineOptions.strict()` and
+`EngineOptions.sandbox()`, builders `with_strict`,
+`with_allow_raw`, `with_context_lint`, `with_template_allowlist`);
+the lint policy is `LintMode.Auto` (enforced exactly in strict
+mode, the default), `LintMode.On`, or `LintMode.Off`.
 
 ## Syntax
 
@@ -76,6 +112,130 @@ that is not in the context renders as empty text.
 {{ html | escape }}   {# explicit escape #}
 ```
 
+Autoescaping is context-aware. At compile time a small HTML state
+machine classifies every output node by its lexical position —
+HTML text, quoted/unquoted attribute, URL attribute, event-handler
+attribute, `<script>`/`<style>` element, style attribute, RCDATA
+(`<title>`/`<textarea>`), comment, srcdoc, and tag-name /
+attribute-name positions — and the writer escapes accordingly in
+every mode: plain values are escaped `& < > " '` in text and quoted
+attributes, attribute-encoded (spaces, `=`, backtick, quotes become
+numeric entities) in unquoted attributes, and scheme-validated
+first in URL attributes (`href`, `src`, `action`, …), so a plain
+`javascript:` or `//host` value becomes `#` even without `| url`.
+
+The strict context lint (on in strict mode, see "Strict mode")
+additionally rejects positions no escaping can make safe, and
+compositions whose safety belongs to another context:
+
+```jinja
+<a href="{{ link | url }}">{{ label }}</a>   {# safe: whole-URL check #}
+<a href="/u/{{ name | urlsegment }}/edit">   {# safe: proven component #}
+<script>var x = {{ value | json | raw }};</script>  {# safe #}
+<{{ tag }} {{ attr }}>                       {# UnsafeContext: dynamic names #}
+<button onclick="{{ handler }}">             {# UnsafeContext: event handler #}
+<a href="{{ link }}">                        {# UnsafeContext in strict: needs |url #}
+<div class={{ cls }}>                        {# UnsafeContext in strict: needs |attr #}
+<a title="{{ badge() }}">                    {# UnsafeContext: macro in attribute #}
+<script>var x = {{ value }};</script>        {# UnsafeContext: needs |json|raw #}
+```
+
+- Dynamic tag/attribute names and event-handler interpolation have
+  no safe encoding. Use literal allowlist branches
+  (`{% if tag == "div" %}<div>…{% endif %}`), conditional literal
+  attributes, and `data-*` attributes bound from a static script.
+- `| url` validates a whole URL (http/https/mailto/tel/relative
+  only; `javascript:`, `data:`, `//host`, and tab/case-disguised
+  schemes become `#`). `| urlencode` / `| urlsegment` / `| query`
+  encode one URL *component* (`/` included) and are accepted by the
+  lint only after a literal path/query prefix that already fixes
+  the scheme. Never sanitize a URL with `| replace`.
+- `| json` is plain text, so its quotes are escaped on output and it
+  cannot break out of a quoted attribute; in an unquoted attribute
+  the writer attribute-encodes it. Inside `<script>` write
+  `{{ value | json | raw }}` explicitly; the encoder escapes
+  `< > & '`, space, `=`, backtick, and U+2028/U+2029 as `\uXXXX`,
+  so the raw form cannot close the script element, and NaN/Infinity
+  anywhere in the value is a `JsonNonFinite` error. Never add
+  `| raw` in an attribute — the lint rejects it.
+- `| attr` encodes a value for an *unquoted* attribute (and is the
+  safe route for macro output in an attribute: `{{ badge() | attr }}`),
+  `| js` is a quoted JS string literal (`| js | raw` inside
+  `<script>` only), `| css` / `| cssident` escape CSS values and
+  identifiers for `<style>` and style attributes, `| cssurl`
+  scheme-validates then CSS-escapes a `url(...)` value, and
+  `| srcdoc` encodes already-safe HTML into an `srcdoc` attribute
+  (plain text input is an error).
+- Safe markup (`safe(...)`, a macro result, a `{% set %}` capture)
+  is a distinct type, and escaping it is a no-op: `| escape` is
+  idempotent, so safe values are never escaped twice. When a
+  filter or `~`/`+` mixes plain text into safe markup — a `join`
+  item or separator, a `replace` argument, a concatenated value —
+  the plain part is escaped first unless it is itself safe, and
+  the result stays safe. `loop.cycle(...)` returns the picked
+  value with its own type, escaped on output like any other value.
+  Never mark user data with `safe(...)`. Safe markup is safe for
+  HTML *text*: when a macro result or capture reaches an attribute,
+  URL, script, style, RCDATA, srcdoc, foreign-content, or CDATA
+  position through a loop variable, a macro parameter, an include,
+  or inheritance, the writer re-encodes it for that position
+  instead of writing it raw (a final `| raw` or a final
+  `| attr`/`| escape`/`| srcdoc` keeps its explicit meaning).
+
+Lint model, stated plainly: control flow is a may-analysis — an
+`if` merges every branch end state (plus the fall-through state
+without an `else`), and a `for` body is linted from its entry
+state and again from the merged entry-or-after-one-iteration
+state, so a context one branch or iteration opens cannot hide
+behind another; past eight distinct possible states the position
+is ambiguous and dynamic output there is rejected, and total
+lint work is budgeted by source size so nested loops cannot make
+compilation exponential. Macro, set-block, filter-block, and
+call-block bodies are linted as text fragments and their call
+site must be a text position; a block/include slot inside a tag
+or attribute is rejected. Foreign content (SVG/MathML) is
+tracked with an element stack: HTML integration points
+(`foreignObject`, `desc`, MathML text integration points) return
+to HTML rules, breakout start tags pop foreign content as the
+HTML parser does, self-closing syntax and CDATA sections are
+recognised there, and safe-markup producers may not emit into
+foreign text, where an HTML breakout tag would mutate the tree.
+`<noscript>`, `<xmp>`, `<iframe>`, `<noembed>`, and `<noframes>`
+content likewise receives no safe-markup producer. A URL
+component filter is accepted only after a literal prefix that
+provably fixes the scheme and host — an entity, backslash, or
+whitespace in the prefix, a protocol-relative prefix, a bare
+scheme (`javascript:`), and data in host position
+(`https://{{ host | urlencode }}`) are all rejected. SMIL
+`values`/`to`/`from`/`by` on animate/set elements, `srcset`, and
+`xlink:href` are URL positions. Host-supplied `safe(...)` values
+are trusted in HTML text — that is the host's explicit assertion
+— and are re-encoded like any safe markup in other positions.
+
+### Untrusted templates
+
+A template author who can write `| raw` can output anything, so for
+untrusted templates use the sandbox profile and a context that holds
+no secrets:
+
+```blood
+let e = bloodstack_template.Engine.new_strict()
+e.set_allow_raw(false)                       // |raw / |safe is an error
+let allowed = Vec.new<str>()
+allowed.push("partials/card".clone())
+e.set_template_allowlist(allowed)            // include/extends/import
+```
+
+The `EngineOptions.sandbox()` preset is strict, disables `|raw`,
+enforces the context lint, and denies include/extends/import
+until the host names an allowlist with
+`with_template_allowlist(...)`; the host's own entry-template
+render is not restricted. Imports are *without context* by
+default (as in Jinja); write
+`with context` explicitly to share the render context. Source size
+(1 MiB), output size (8 MiB), render steps, recursion depth, and the
+registered-template count are budgeted and reported as errors.
+
 ### Filters
 
 | Filter | Example | Result |
@@ -86,7 +246,10 @@ that is not in the context renders as empty text.
 | `default("none")` (alias `d`) | `{{ nickname \| default("none") }}` | `none` |
 | `join("-")` | `{{ tags \| join("-") }}` | `a-b` |
 | `truncate(10)` / `truncate(10, "..")` | `{{ long \| truncate(10) }}` | `hello...` |
-| `urlencode` | `{{ query \| urlencode }}` | `a%20b/c%3Fd%3De%26f` |
+| `urlencode` | `{{ query \| urlencode }}` | `a%20b%2Fc%3Fd%3De%26f` |
+| `url` | `{{ link \| url }}` | safe href value, or `#` |
+| `attr` / `js` / `css` / `cssident` / `cssurl` / `srcdoc` | `{{ v \| attr }}` | context-encoded value |
+| `urlsegment` / `query` | `{{ v \| urlsegment }}` | one URL component, `/` encoded |
 | `json` (alias `tojson`) | `{{ user \| json }}` | `{"name":"Ana"}` |
 | `slugify` | `{{ headline \| slugify }}` | `halo-dunia-2026-baru` |
 | `number` / `number(2)` | `{{ price \| number(2) }}` | `1,234.57` |
@@ -101,16 +264,32 @@ that is not in the context renders as empty text.
 Filters chain: `{{ headline | slugify | upper }}`, bind tighter than
 operators, work in any expression (`{% if xs | length > 2 %}`), and
 take expression arguments (`{{ nickname | default(fallback) }}`). An
-unknown filter is a render error, not silently ignored.
+unknown filter is a render error, not silently ignored. Argument
+counts are validated when the template compiles (an argument a
+filter does not take is an error), and argument types are checked
+at render: for example `truncate` needs a non-negative integer
+length and a string ending, `number` needs a number and 0–6
+decimals, `date` needs a unix timestamp and a string format,
+`join` needs a list/map/string and a string separator, and
+`replace` needs two strings with a non-empty search string.
 
 Notes:
 
 - `truncate` cuts at a word boundary and, like Jinja, leaves strings up
   to 5 characters over the limit whole.
-- `urlencode` percent-encodes everything except unreserved characters
-  and `/`.
-- `json` output is marked safe; `<`, `>`, `&` and `'` inside strings are
-  written as `\u003c`-style escapes, so it is safe to embed in a page.
+- `urlencode` percent-encodes one URL component: everything except
+  unreserved characters, `/` included, so `//host` and `../` cannot
+  smuggle structure through a component.
+- `url` validates a whole URL for a quoted `href`/`src`: only
+  http, https, mailto, tel, and relative references survive.
+- `json` output is plain text (its structural quotes are escaped on
+  output, so it cannot break out of an attribute); `<`, `>`, `&`,
+  `'`, space, `=`, backtick, and U+2028/U+2029 inside strings are
+  written as `\u003c`-style escapes, and NaN/Infinity is an error.
+  Use `| json | raw` inside `<script>` only.
+- `default` follows Jinja: it replaces an undefined/null value, or
+  any falsy value with `default("x", true)`. `0`, `false` and `""`
+  are real values and are kept otherwise.
 - `slugify` transliterates Latin-1 accents (`Crème brûlée` ->
   `creme-brulee`), folds to lowercase, turns runs of anything else
   into one `-`, and drops edge dashes.
@@ -171,7 +350,9 @@ characters.
 
 - Arguments are positional or keyword (`name=value`); defaults are
   evaluated in the caller's scope and may reference earlier
-  parameters. Extra positional arguments collect into `varargs`,
+  parameters. The exception is a macro imported without context
+  (the default): its defaults see only earlier parameters, never
+  the caller's context or locals. Extra positional arguments collect into `varargs`,
   extra keywords into `kwargs`, as in Jinja. Giving one parameter
   twice (positional plus keyword, or a repeated keyword) is a render
   error; an omitted required argument renders as empty.
@@ -218,9 +399,20 @@ be an expression (`{% extends layout %}`), comments may precede the
 `extends` tag, `{% endblock title %}` names are checked, a duplicate
 block name in one template is an error, and
 `{% block content required %}` errors when a child does not override
-it. Includes accept a list of fallback names, an option to skip
-absent templates, a dynamic name, and `without context`; an included template's blocks
+it. Includes accept a list of fallback names, `ignore absent`, a
+dynamic name, and `without context`; an included template's blocks
 are its own — the including page's overrides do not leak into it.
+
+Template names are registry keys, never filesystem paths.
+Traversal-shaped names — `.` or `..` segments, a leading or
+trailing slash, an empty segment, a backslash, a drive/scheme
+colon, or a control character — are rejected at `render`,
+`include`, `extends`, and `import`, including dynamic include
+names taken from context data and even with `ignore absent`
+(that option covers absent templates, not invalid names).
+Ordinary names such as `partials/card` and `emails/welcome.html`
+are fine, and encoded forms are never decoded: `%2e%2e/secret`
+is just an absent registry key.
 
 ### Comments, set, raw, filter blocks
 
@@ -259,10 +451,32 @@ parent or macro, an unclosed tag, an unknown tag or filter, a bad
 expression, a bad macro call, division by zero, and excessive
 recursion are errors with a message, never a panic.
 
+The `*_typed` variants (`Engine.render_typed`,
+`Engine.render_str_typed`, `Engine.add_checked_typed`,
+`render_typed`, `render_strict_typed`) return
+`Result<str, TemplateError>` instead: `kind()` / `kind_name()`
+(`Parse`, `Undefined`, `UnsafeContext`, `LimitExceeded`,
+`NotFound`, `InvalidName`, `NotAllowed`, `Filter`, `Render`),
+`message()`, `template_name()`, `context()` (the HTML position for
+`UnsafeContext` errors, e.g. `event-handler attribute onclick`),
+and `line()` / `column()` (0 when the failing node has no known
+source span — nodes do not carry spans yet).
+`lint_template(source)` / `Engine.lint(source)` check one source
+string for unsafe HTML output positions without rendering it.
+
 ## Known limits
 
-- An unset variable renders as empty text (there is no strict
-  undefined mode); use `is defined` or the `default` filter to check.
+- The context lint is enforced in strict mode (or with
+  `LintMode.On`); the default lenient engine still renders dynamic
+  tag/attribute names and event-handler interpolation, escaped as
+  text. Turn the lint on for templates you do not fully trust, and
+  see the lint approximation note under "Output and autoescaping"
+  (branch sequencing, fragment bodies, foreign content).
+- The default engine is lenient: an unset variable renders as empty
+  text. `Engine.new_strict()` / `render_strict` makes undefined
+  variables, attributes, indexes, and omitted macro arguments
+  render errors, except under `is defined` and the `default`
+  filter (see "Strict mode").
 - No dictionary literals, slicing, `is odd`/`is even` tests,
   `loop.changed`, recursive loops, `{% do %}`, `{% autoescape %}`
   (autoescaping is always on; use `| raw` per value), or
@@ -274,53 +488,55 @@ recursion are errors with a message, never a panic.
 - Blocks always see the surrounding loop variables (Jinja's
   `scoped` behaviour); the `scoped` modifier is accepted and is a
   no-op.
-- Macro/include/inheritance nesting is capped at 64 levels and
-  template tag nesting at 200, reported as render errors.
+- Macro/include/inheritance nesting is capped at 64 levels,
+  template tag nesting at 200, and expression nesting at 200;
+  total fan-out work (loop iterations, macro/caller/`super()`
+  calls, includes) is budgeted per render, so exponential
+  self-rendering ends in an error rather than running forever.
+  Deeply nested context values stop recursing in display, JSON,
+  and output helpers past a fixed depth.
 
 ## Benchmark
 
-Measured on v0.2.0. Cached (compile-once, render-many) render of one page template — a
-heading with `upper`, a 20-item loop with `loop.index`, a conditional
-and two escaped fields per item, and a footer; 1,280 bytes of output
-per render — 5,000 renders per run, 9 paired rounds alternating order
-on one shared, heavily loaded 4-core VM (load average ~18), Blood
-0.0.28, this package at 0.2.0, Jinja2 3.1.6 with autoescape on and a
-compiled template reused. Treat the absolute numbers as noisy and the
-paired ratio as the signal. Every engine produced byte-identical
-output (6,400,000 bytes per run). This is a single-machine result
-for package 0.2.0 on this one template and data set; it has not
-been reproduced on a second machine, it does not describe the
-current 0.3.0 package (whose cached rendering regressed on the
-umbrella benchmark workload — see the Bloodstack BENCHMARKS.md
-canonical rerun, where the cached win claim is withdrawn), and no
-claim is made for other templates, context sizes, or feature
-mixes. (The umbrella benchmark in the Bloodstack
-repository measures a different workload — 466-byte base+page source,
-50 users, 2,922-byte output, two machines — and reports its own
-scoped ratios there; do not mix the two.)
+Canonical workload: a base template (197 bytes) and a page template
+that extends it (269 bytes; 466 bytes of source total), a 50-user
+context, layout inheritance with two blocks, `upper` and `length`
+filters, a loop with `loop.index`, a per-user conditional, and
+autoescaped fields; output is 2,922 bytes. "Cached" is
+compile-once, render-many on both sides (registered once with
+`Engine.add` here; a compiled template object reused on the other
+side, autoescape on). "Fresh" parses/compiles plus renders on
+every iteration. Seven interleaved rounds on one instabox machine
+(4 vCPUs, 8 GiB RAM, load average 0.08–0.41 during the run),
+Blood 0.0.28 release build, this package at 0.4.0, Python 3.13.5,
+Jinja2 3.1.6; 3,000 cached renders and 1,000 fresh renders per
+round, warm-up first, in-process timing. The correctness sample
+was byte-identical on both sides (`cmp` on the full sample line).
+Ratios describe this template, context size, feature mix, and
+machine only.
 
-| Engine | Median | Min |
-|---|---|---|
-| This package, before this tuning pass | 1.125 s | 0.681 s |
-| This package, current | 0.581 s | 0.206 s |
-| Jinja2 3.1.6 (Python, autoescape on, compiled template) | 3.461 s | 2.170 s |
+| Metric (median ns/render) | This package | Jinja2 3.1.6 | Ratio |
+|---|---:|---:|---:|
+| Cached render | 12,738 | 136,025 | 0.09× |
+| Fresh parse + render | 39,066 | 1,067,127 | 0.04× |
 
-On that workload and machine only, that is roughly 1.9× faster than
-this package's own previous cached-render path (median paired ratio
-0.45 — a before/after tuning ratio, not a comparison against
-Jinja2) and a ratio of medians of roughly 6× against Jinja2 3.1.6
-(3.461 s vs 0.581 s median per 5,000-render run) on the same
-template and data. The tuning: pre-parsed filters, one growable
-output buffer instead of string concatenation per node, borrowed value
-lookup with in-place writing for text/integer/boolean output, loop
-state as a stack instead of a map allocated per iteration, and locals
-pushed/popped in place instead of cloned per iteration.
+Cached ranges across the seven rounds: 12,340–13,576 here and
+134,076–136,580 for Jinja2. An earlier merged build regressed
+cached rendering to 615,431 ns/render on this workload because
+the host context, the loop list, and each loop item were
+deep-cloned on every render (1,308 heap allocations per render);
+the context and loop items are now borrowed and the loop
+variable is bound by index (50 allocations per render), which
+restored and extended the win without dropping any feature. No claim is made for other
+templates, context sizes, feature mixes, or machines.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 71 tests, including deterministic parser fuzz
+blood test    # 108 tests, including deterministic parser fuzz
+              # and XSS negative tests (cycle/filter taint, json
+              # in attributes, urlencode/url schemes, sandbox)
               # and source/output budget caps (fuzz_tests.blood)
 cd examples && blood run     # example app
 ```
@@ -335,5 +551,4 @@ each release states the Blood toolchain it was tested against.
 
 ## License
 
-MIT. Part of [Bloodstack](https://github.com/0xLulzSec/bloodstack) — one
-language, one binary, every layer.
+MIT.
