@@ -25,4 +25,4 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 ```
 
-Run it with `blood run` from the package root (main.blood is the same program).
+Run it with `blood run` from this `examples/` directory (the example is its own workspace member; the library package has no entry point).
