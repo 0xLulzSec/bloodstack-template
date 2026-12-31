@@ -534,7 +534,7 @@ templates, context sizes, feature mixes, or machines.
 
 ```bash
 blood check
-blood test    # 108 tests, including deterministic parser fuzz
+blood test    # 116 tests, including deterministic parser fuzz
               # and XSS negative tests (cycle/filter taint, json
               # in attributes, urlencode/url schemes, sandbox)
               # and source/output budget caps (fuzz_tests.blood)
