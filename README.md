@@ -657,7 +657,7 @@ templates, context sizes, feature mixes, or machines.
 
 ```bash
 blood check
-blood test    # 209 tests declared in source (206 in tests.blood,
+blood test    # 217 tests declared in source (214 in tests.blood,
               # 3 in fuzz_tests.blood), including deterministic
               # parser fuzz and XSS negative tests (cycle/filter
               # taint, json in attributes, urlencode/url schemes,

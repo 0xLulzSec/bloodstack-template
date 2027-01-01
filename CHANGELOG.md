@@ -5,6 +5,28 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- QC2 Luna wave23 residuals re-verified against the main tree
+  (the hardening/qc-pass snapshot had regressed it, 162 vs 209
+  tests; main code/tests are restored under the pinned CI):
+  CDATA inside a foreign script/style now keeps the parent
+  script/CSS context instead of inert cdata text; the writer
+  floor encodes a raw quote/RCDATA closer inside a Safe value
+  reached through the no-op |escape in a quoted attribute,
+  RCDATA or foreign text (existing entities preserved, never
+  double-encoded); CSS url-bearing functions (image-set,
+  cross-fade, image, element, paint, nested url()) are URL
+  positions even without a literal url(; out-of-range integer
+  and float literals are parse errors instead of silent 0/inf;
+  the UTF-8 decoder validates continuation bytes, overlong
+  forms, surrogates and the U+10FFFF ceiling (invalid becomes
+  U+FFFD); byte-buffer decode failures surface U+FFFD instead
+  of an empty fail-open string. Tier-A masking, producer
+  flooring and fragment scheme/host assembly already held on
+  main and gained regression tests. 8 qc2 tests added (217
+  declared).
+
 ## [0.4.0] - 2026-12-31
 
 ### Changed

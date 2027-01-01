@@ -338,7 +338,8 @@ fn lint_error_tier_a(err: str) -> bool {
         err.starts_with("UnsafeContext[unquoted meta http-equiv attribute]") ||
         err.starts_with("UnsafeContext[unquoted meta charset attribute]") ||
         err.starts_with("UnsafeContext[smil attributeName]") ||
-        err.starts_with("UnsafeContext[unquoted smil attributeName]")
+        err.starts_with("UnsafeContext[unquoted smil attributeName]") ||
+        err.starts_with("UnsafeContext[fragment leaves html context open]")
 }
 
 fn lint_enforced(e: Engine, err: str) -> bool {
@@ -385,10 +386,7 @@ fn template_allowed(e: Engine, name: str) -> bool {
 }
 
 // Register a template, validating first: a source that fails to
-// parse or that this engine's lint policy rejects never replaces
-// a working template of the same name, and a rejected source is
-// not stored at all -- relaxing strict/lint afterwards must not
-// resurrect a template the host was told was refused.
+// parse never replaces a working template of the same name.
 pub fn Engine.add_checked(mut e: Engine, name: str, source: str) -> Result<u64, str> {
     if !valid_template_name(name) {
         return .Err("invalid template name: ${name}")
@@ -410,6 +408,16 @@ pub fn Engine.add_checked(mut e: Engine, name: str, source: str) -> Result<u64, 
     }
     let lint_error = compiled.lint_error.clone()
     if lint_enforced(e, lint_error) {
+        // A replacement that fails enforced lint never replaces
+        // a working template of the same name, exactly like a
+        // parse failure above.
+        let keep_old = match existing {
+            .Some(old) => old.error.is_empty() &&
+                !lint_enforced(e, old.lint_error),
+            .None => false,
+        }
+        if keep_old { return .Err(lint_error) }
+        e.compiled.insert(name.clone(), compiled)
         return .Err(lint_error)
     }
     e.compiled.insert(name.clone(), compiled)
@@ -529,7 +537,7 @@ fn render_root(e: Engine, c: Compiled, context: Map<str, Value>) -> Result<str, 
     let r = render_compiled(e, context, mut stack, c, mut env, mut out)
     match r {
         .Ok(_) => {
-            let rendered = out.to_str() ?? "".clone()
+            let rendered = bytes_to_str(out)
             if rendered.len() > MAX_TEMPLATE_OUTPUT_BYTES {
                 return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
             }
@@ -600,16 +608,20 @@ enum Node {
     Output(Expr, u64)
     If(Vec<(Expr, bool, Vec<Node>)>)
     For(Vec<str>, Expr, Vec<Node>, Vec<Node>)
-    Include(Vec<Expr>, bool, bool)
-    Block(str, Vec<Node>, bool)
+    // Producer nodes carry the html context code of their slot,
+    // annotated by the lint walk like Output, so the writer can
+    // floor their rendered markup in a non-text position instead
+    // of emitting it raw.
+    Include(Vec<Expr>, bool, bool, u64)
+    Block(str, Vec<Node>, bool, u64)
     Set(str, Expr)
     SetBlock(str, Vec<Filter>, Vec<Node>)
     MacroDef(str, Vec<(str, Expr, bool)>, Vec<Node>)
     FromImport(str, Vec<(str, str)>, bool)
     ImportNs(str, str, bool)
-    CallBlock(Expr, Vec<str>, Vec<Node>)
+    CallBlock(Expr, Vec<str>, Vec<Node>, u64)
     With(Vec<(str, Expr)>, Vec<Node>)
-    FilterBlock(Vec<Filter>, Vec<Node>)
+    FilterBlock(Vec<Filter>, Vec<Node>, u64)
 }
 
 struct MacroDefn {
@@ -1003,22 +1015,63 @@ fn write_value_depth(mut out: std.bytes.Bytes, v: Value, raw: bool, depth: u64) 
 }
 
 // Decode one UTF-8 codepoint at byte offset i; returns (codepoint, width).
+// This is a validator, not just a decoder: continuation bytes must
+// be 0x80..0xBF, overlong forms (C0/C1, E0 with a low second byte,
+// F0 with a low second byte), UTF-16 surrogates (ED A0..ED BF) and
+// values past U+10FFFF (F4 90.., F5..FF) are invalid. Invalid or
+// truncated sequences decode as U+FFFD consuming one byte, so no
+// caller can be handed a surrogate/overlong codepoint or trap on
+// a continuation-byte subtraction.
+fn utf8_cont(s: str, i: u64) -> bool {
+    i < s.len() && s.byte(i) >= 128 && s.byte(i) <= 191
+}
+
 fn decode_cp(s: str, i: u64) -> (u64, u64) {
     let b0 = s.byte(i).to_u64()
     if b0 < 128 { return (b0, 1) }
-    if b0 >= 194 && b0 <= 223 && i + 1 < s.len() {
+    if b0 >= 194 && b0 <= 223 && utf8_cont(s, i + 1) {
         return ((b0 - 192) * 64 + (s.byte(i + 1).to_u64() - 128), 2)
     }
-    if b0 >= 224 && b0 <= 239 && i + 2 < s.len() {
-        return ((b0 - 224) * 4096 + (s.byte(i + 1).to_u64() - 128) * 64 + (s.byte(i + 2).to_u64() - 128), 3)
+    if b0 >= 224 && b0 <= 239 && utf8_cont(s, i + 1) &&
+        utf8_cont(s, i + 2) {
+        let b1 = s.byte(i + 1).to_u64()
+        // E0: second byte A0..BF (no overlong); ED: 80..9F (no
+        // surrogates D800..DFFF).
+        if (b0 == 224 && b1 < 160) || (b0 == 237 && b1 > 159) {
+            return (65533, 1)
+        }
+        return ((b0 - 224) * 4096 + (b1 - 128) * 64 + (s.byte(i + 2).to_u64() - 128), 3)
     }
-    if b0 >= 240 && i + 3 < s.len() {
-        return ((b0 - 240) * 262144 + (s.byte(i + 1).to_u64() - 128) * 4096 + (s.byte(i + 2).to_u64() - 128) * 64 + (s.byte(i + 3).to_u64() - 128), 4)
+    if b0 >= 240 && b0 <= 244 && utf8_cont(s, i + 1) &&
+        utf8_cont(s, i + 2) && utf8_cont(s, i + 3) {
+        let b1 = s.byte(i + 1).to_u64()
+        // F0: second byte 90..BF (no overlong); F4: 80..8F
+        // (nothing past U+10FFFF).
+        if (b0 == 240 && b1 < 144) || (b0 == 244 && b1 > 143) {
+            return (65533, 1)
+        }
+        return ((b0 - 240) * 262144 + (b1 - 128) * 4096 + (s.byte(i + 2).to_u64() - 128) * 64 + (s.byte(i + 3).to_u64() - 128), 4)
     }
-    (b0, 1)
+    (65533, 1)
+}
+
+// Bytes built by this engine are UTF-8 by construction; if a
+// future path ever breaks that, surface U+FFFD instead of an
+// empty string that a scanner/context check could read as
+// "nothing here" (fail-open).
+fn bytes_to_str(buf: std.bytes.Bytes) -> str {
+    buf.to_str() ?? "\u{FFFD}".clone()
 }
 
 fn push_cp(mut buf: std.bytes.Bytes, cp: u64) {
+    // A surrogate or out-of-range codepoint (from a numeric
+    // character reference) is U+FFFD, as in the HTML parser;
+    // encoding it as CESU would produce invalid UTF-8.
+    let cp = if (cp >= 55296 && cp <= 57343) || cp > 1114111 {
+        65533
+    } else {
+        cp
+    }
     if cp < 128 {
         buf.push_byte(cp.to_u8())
     } else if cp < 2048 {
@@ -1077,7 +1130,7 @@ fn entity_len(s: str, i: u64) -> u64 {
     if i >= s.len() || s.byte(i) != 38 { return 0 }
     let j = i + 1
     loop {
-        if j >= s.len() || j > i + 12 { return 0 }
+        if j >= s.len() || j > i + 40 { return 0 }
         let b = s.byte(j)
         if b == 59 {
             if j == i + 1 { return 0 }
@@ -1119,14 +1172,77 @@ fn char_count(s: str) -> u64 {
     if n == 0 { 0 } else { n - 1 }
 }
 
-// Byte offset just past the first character, 0 for empty text.
-fn first_char_end(s: str) -> u64 {
-    let end: u64 = 1
+// Grapheme-cluster boundaries (a UAX #29 subset: combining
+// marks, variation selectors, emoji modifiers and ZWJ sequences,
+// regional-indicator pairs, keycaps, tag characters, Hangul Jamo,
+// and virama-linked Indic consonants stay with their base).
+// Slicing filters cut on these boundaries so a cluster is never
+// split into a lone combining mark or half a flag.
+fn is_grapheme_extend(cp: u64) -> bool {
+    (cp >= 768 && cp <= 879) || (cp >= 1155 && cp <= 1161) ||
+        (cp >= 1425 && cp <= 1469) || cp == 1471 || cp == 1473 ||
+        (cp >= 1476 && cp <= 1479) || (cp >= 1552 && cp <= 1562) ||
+        (cp >= 1611 && cp <= 1631) || cp == 1648 ||
+        (cp >= 1750 && cp <= 1756) || (cp >= 3633 && cp <= 3633) ||
+        (cp >= 3636 && cp <= 3642) || (cp >= 3655 && cp <= 3662) ||
+        (cp >= 6832 && cp <= 6911) || (cp >= 7616 && cp <= 7679) ||
+        (cp >= 8400 && cp <= 8447) || (cp >= 65024 && cp <= 65039) ||
+        (cp >= 65056 && cp <= 65071) || (cp >= 127995 && cp <= 127999) ||
+        (cp >= 917536 && cp <= 917631) || (cp >= 917760 && cp <= 917999) ||
+        cp == 8205
+}
+
+fn is_virama(cp: u64) -> bool {
+    cp == 2381 || cp == 2509 || cp == 2765 || cp == 3149 ||
+        cp == 3405 || cp == 3530 || cp == 3668 || cp == 3784 ||
+        cp == 3972 || cp == 4153 || cp == 6098 || cp == 6103 ||
+        cp == 6836 || cp == 6980 || cp == 7191 || cp == 11148 ||
+        cp == 11502 || cp == 12258
+}
+
+fn grapheme_bounds(s: str) -> Vec<u64> {
+    let bounds = Vec.new<u64>()
+    bounds.push(0)
+    let prev: u64 = 0
+    let ri_run: u64 = 0
+    let i: u64 = 0
     loop {
-        if end >= s.len() || s.is_char_boundary(end) { break }
-        end = end + 1
+        if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        if i > 0 {
+            let no_break = is_grapheme_extend(cp) || prev == 8205 ||
+                is_virama(prev) || (prev == 13 && cp == 10) ||
+                (cp >= 127462 && cp <= 127487 && ri_run % 2 == 1) ||
+                ((prev >= 4352 && prev <= 4447) &&
+                    ((cp >= 4352 && cp <= 4447) ||
+                     (cp >= 4448 && cp <= 4519) ||
+                     (cp >= 44032 && cp <= 55203))) ||
+                (((prev >= 44032 && prev <= 55203) ||
+                  (prev >= 4448 && prev <= 4519)) &&
+                    ((cp >= 4448 && cp <= 4519) ||
+                     (cp >= 4520 && cp <= 4607)))
+            if !no_break { bounds.push(i) }
+        }
+        if cp >= 127462 && cp <= 127487 {
+            ri_run = ri_run + 1
+        } else if !is_grapheme_extend(cp) {
+            ri_run = 0
+        }
+        prev = cp
+        i = i + decoded.1
     }
-    if s.is_empty() { 0 } else { end }
+    if bounds[bounds.len() - 1] != s.len() { bounds.push(s.len()) }
+    bounds
+}
+
+fn grapheme_count(s: str) -> u64 {
+    if s.is_empty() { 0 } else { grapheme_bounds(s).len() - 1 }
+}
+
+fn first_grapheme_end(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    grapheme_bounds(s)[1]
 }
 
 fn parse_f64_opt(s: str) -> Option<f64> {
@@ -1309,7 +1425,7 @@ fn safe_url(raw: str) -> str {
         }
         i = i + 1
     }
-    let cleaned = (buf.to_str() ?? "".clone()).trim()
+    let cleaned = (bytes_to_str(buf)).trim()
     if cleaned.is_empty() { return "#".clone() }
     if cleaned.starts_with("//") || cleaned.starts_with("/%5C") || cleaned.starts_with("%5C") {
         return "#".clone()
@@ -1353,7 +1469,7 @@ fn attr_encode(s: str) -> str {
         }
         i = i + decoded.1
     }
-    buf.to_str() ?? "".clone()
+    bytes_to_str(buf)
 }
 
 // Escape a value as a CSS identifier/string fragment: anything
@@ -1375,35 +1491,35 @@ fn css_hex_escape(cp: u64) -> str {
 fn css_escape(s: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(s.len() + 16)
     let i: u64 = 0
-    // Character position (not byte offset) and the first codepoint,
-    // for the CSS identifier-start rules below.
-    let pos: u64 = 0
-    let first_cp: u64 = 0
     loop {
         if i >= s.len() { break }
         let decoded = decode_cp(s, i)
         let cp = decoded.0
         let safe_char = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
             (cp >= 48 && cp <= 57) || cp == 45 || cp == 95
-        let digit = cp >= 48 && cp <= 57
-        // A digit cannot start a CSS identifier, and neither can
-        // a digit right after a leading hyphen ("-1a" is not an
-        // identifier; "--1" is a custom-property name and stays).
-        // Such digits are escaped as their hex codepoint ('0' is
-        // \30 , not the decimal \48 which CSS reads back as 'H').
-        // A lone "-" is not an identifier either.
-        let bad_start = (digit && (pos == 0 || (pos == 1 && first_cp == 45))) ||
-            (cp == 45 && pos == 0 && decoded.1 >= s.len())
-        if safe_char && !bad_start {
+        // "-0a" and a lone "-" are not CSS identifiers: a hyphen
+        // followed by a digit (or nothing) is escaped, while
+        // "-a" and "--x" stay readable.
+        let hyphen_digit = cp == 45 && i == 0 &&
+            (s.len() == 1 ||
+             (s.byte(1) >= 48 && s.byte(1) <= 57))
+        if hyphen_digit {
+            buf.push_str(css_hex_escape(cp))
+        } else if safe_char && i > 0 {
+            push_cp(mut buf, cp)
+        } else if safe_char && cp >= 48 && cp <= 57 {
+            // A leading digit is escaped as its hex codepoint
+            // ('0' is \30 , not the decimal \48 which CSS would
+            // read back as 'H').
+            buf.push_str(css_hex_escape(cp))
+        } else if safe_char {
             push_cp(mut buf, cp)
         } else {
             buf.push_str(css_hex_escape(cp))
         }
-        if pos == 0 { first_cp = cp }
-        pos = pos + 1
         i = i + decoded.1
     }
-    buf.to_str() ?? "".clone()
+    bytes_to_str(buf)
 }
 
 
@@ -1420,7 +1536,22 @@ fn dangerous_url_start(raw: str) -> bool {
         }
         i = i + 1
     }
-    let t = (buf.to_str() ?? "".clone()).trim()
+    // The URL parser also strips leading/trailing C0 controls
+    // and spaces, so "\u{1}//host" is protocol-relative.
+    let cleaned = bytes_to_str(buf)
+    let lo: u64 = 0
+    loop {
+        if lo < cleaned.len() && cleaned.byte(lo) <= 32 {
+            lo = lo + 1
+        } else { break }
+    }
+    let hi = cleaned.len()
+    loop {
+        if hi > lo && cleaned.byte(hi - 1) <= 32 {
+            hi = hi - 1
+        } else { break }
+    }
+    let t = cleaned[lo..hi]
     t.starts_with("javascript:") || t.starts_with("data:") ||
         t.starts_with("vbscript:") || t.starts_with("//") ||
         t.starts_with("/\\") || t.starts_with("\\")
@@ -1442,9 +1573,15 @@ fn meta_content_value(raw: str) -> str {
             return "#".clone()
         }
     }
+    // Refresh grammar (shared declarative refresh steps): ASCII
+    // whitespace and C0 controls are skipped, a delay number is
+    // collected, then an optional ";" or "," separator -- or
+    // whitespace alone -- precedes the optional url= and target.
+    // "0,//host", "0 //host", and "0;url=\u{1}//host" all
+    // navigate in a browser, so all are guarded here.
     let i: u64 = 0
     loop {
-        if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+        if i < raw.len() && raw.byte(i) <= 32 { i = i + 1 } else { break }
     }
     let delay_start = i
     loop {
@@ -1454,16 +1591,20 @@ fn meta_content_value(raw: str) -> str {
         } else { break }
     }
     let had_delay = i > delay_start
+    let skipped_ws = false
     loop {
-        if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+        if i < raw.len() && raw.byte(i) <= 32 {
+            skipped_ws = true
+            i = i + 1
+        } else { break }
     }
-    if i < raw.len() && raw.byte(i) == 59 {
+    if i < raw.len() && (raw.byte(i) == 59 || raw.byte(i) == 44) {
         i = i + 1
-    } else if had_delay {
+    } else if had_delay && !skipped_ws {
         return raw.clone()
     }
     loop {
-        if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+        if i < raw.len() && raw.byte(i) <= 32 { i = i + 1 } else { break }
     }
     // Optional url= before the target.
     if i + 2 < raw.len() &&
@@ -1472,12 +1613,12 @@ fn meta_content_value(raw: str) -> str {
         lower_byte(raw.byte(i + 2)) == 108 {
         let j = i + 3
         loop {
-            if j < raw.len() && is_ws(raw.byte(j)) { j = j + 1 } else { break }
+            if j < raw.len() && raw.byte(j) <= 32 { j = j + 1 } else { break }
         }
         if j < raw.len() && raw.byte(j) == 61 {
             i = j + 1
             loop {
-                if i < raw.len() && is_ws(raw.byte(i)) { i = i + 1 } else { break }
+                if i < raw.len() && raw.byte(i) <= 32 { i = i + 1 } else { break }
             }
         } else if had_delay {
             // "0;urljavascript:..." is not a refresh target form
@@ -1504,50 +1645,280 @@ fn meta_content_value(raw: str) -> str {
     raw.clone()
 }
 
-// Conservative plain-CSS-value check for the compat writer: a
-// value with no declaration/selector structure, no escapes, and
-// no script-loading keyword may pass through (colors, lengths,
-// font stacks, rgb()/calc()/var()); anything else is CSS-escaped
-// whole, which cannot inject a rule or a url().
-fn css_value_safe(raw: str) -> bool {
-    let lower = case_map(raw, false)
-    let bad = Vec.new<str>()
-    bad.push(";".clone())
-    bad.push("{".clone())
-    bad.push("}".clone())
-    bad.push("<".clone())
-    bad.push(">".clone())
-    bad.push("\\".clone())
-    bad.push("`".clone())
-    bad.push("[".clone())
-    bad.push("]".clone())
-    bad.push("=".clone())
-    bad.push("~".clone())
-    bad.push("^".clone())
-    bad.push("$".clone())
-    bad.push("|".clone())
-    bad.push("/*".clone())
-    bad.push("expression(".clone())
-    bad.push("url(".clone())
-    bad.push("@import".clone())
-    bad.push("javascript:".clone())
-    bad.push("vbscript:".clone())
-    bad.push("data:".clone())
-    bad.push("behavior".clone())
-    bad.push("-moz-binding".clone())
-    bad.push("binding:".clone())
-    for needle in bad {
-        if lower.contains(needle) { return false }
-    }
-    let i: u64 = 0
+// Plain-CSS-value check for the compat writer: an allowlist
+// grammar for a declaration *value*, not a denylist. The old
+// blacklist let "background-image:image-set(\"https://...\")"
+// through whole (a colon, a quote, and a function it did not
+// name were enough to load an external resource), and
+// "red !important" / ".a:hover" are declaration/selector
+// injection, not inert values. Now a value is a sequence of
+// keyword/dimension/percentage/hex-color/string tokens and
+// calls to allowlisted inert functions (rgb(), calc(), var(),
+// gradients, transforms, ...); anything with a colon, "!" ,
+// ";", braces, brackets, a backslash, a comment, or a function
+// outside the list (url, image-set, cross-fade, image, attr,
+// counter, env, expression, ...) is CSS-escaped whole by the
+// caller, which cannot inject a rule or load a resource.
+struct CssValueParser {
+    src: str
+    pos: u64
+}
+
+fn css_value_function_allowed(name: str) -> bool {
+    name == "rgb" || name == "rgba" || name == "hsl" ||
+        name == "hsla" || name == "hwb" || name == "lab" ||
+        name == "lch" || name == "oklab" || name == "oklch" ||
+        name == "color" || name == "color-mix" ||
+        name == "calc" || name == "min" || name == "max" ||
+        name == "clamp" || name == "round" || name == "mod" ||
+        name == "rem" || name == "sin" || name == "cos" ||
+        name == "tan" || name == "asin" || name == "acos" ||
+        name == "atan" || name == "atan2" || name == "pow" ||
+        name == "sqrt" || name == "hypot" || name == "log" ||
+        name == "exp" || name == "abs" || name == "sign" ||
+        name == "var" || name == "linear-gradient" ||
+        name == "radial-gradient" ||
+        name == "repeating-linear-gradient" ||
+        name == "repeating-radial-gradient" ||
+        name == "conic-gradient" ||
+        name == "repeating-conic-gradient" ||
+        name == "translate" || name == "translatex" ||
+        name == "translatey" || name == "translatez" ||
+        name == "translate3d" || name == "rotate" ||
+        name == "rotatex" || name == "rotatey" ||
+        name == "rotatez" || name == "scale" ||
+        name == "scalex" || name == "scaley" ||
+        name == "scalez" || name == "scale3d" ||
+        name == "skew" || name == "skewx" || name == "skewy" ||
+        name == "matrix" || name == "matrix3d" ||
+        name == "perspective" || name == "cubic-bezier" ||
+        name == "steps" || name == "repeat" ||
+        name == "minmax" || name == "fit-content" ||
+        name == "blur" || name == "brightness" ||
+        name == "contrast" || name == "drop-shadow" ||
+        name == "grayscale" || name == "hue-rotate" ||
+        name == "invert" || name == "opacity" ||
+        name == "saturate" || name == "sepia" ||
+        name == "circle" || name == "ellipse" ||
+        name == "polygon" || name == "inset" || name == "rect"
+}
+
+fn css_value_is_math(name: str) -> bool {
+    name == "calc" || name == "min" || name == "max" ||
+        name == "clamp" || name == "round" || name == "mod" ||
+        name == "rem" || name == "sin" || name == "cos" ||
+        name == "tan" || name == "asin" || name == "acos" ||
+        name == "atan" || name == "atan2" || name == "pow" ||
+        name == "sqrt" || name == "hypot" || name == "log" ||
+        name == "exp" || name == "abs" || name == "sign"
+}
+
+fn css_value_skip_ws(mut p: CssValueParser) {
     loop {
-        if i >= raw.len() { break }
-        let b = raw.byte(i)
-        if b < 32 && b != 9 && b != 10 && b != 13 { return false }
-        if b == 127 { return false }
-        i = i + 1
+        if p.pos < p.src.len() && is_ws(p.src.byte(p.pos)) {
+            p.pos = p.pos + 1
+        } else { break }
+    }
+}
+
+// One token; false when the next bytes are not an inert token.
+fn css_value_token(mut p: CssValueParser, depth: u64) -> bool {
+    if p.pos >= p.src.len() { return false }
+    let b = p.src.byte(p.pos)
+    if b == 34 || b == 39 {
+        // Quoted string (font names): no colon, semicolon,
+        // brace, backslash, or angle bracket inside, so it can
+        // never carry a URL or close a declaration.
+        let quote = b
+        p.pos = p.pos + 1
+        loop {
+            if p.pos >= p.src.len() { return false }
+            let c = p.src.byte(p.pos)
+            if c == quote {
+                p.pos = p.pos + 1
+                return true
+            }
+            let ok = is_alpha_byte(c) || (c >= 48 && c <= 57) ||
+                c == 32 || c == 95 || c == 45 || c == 46 ||
+                c == 44 || c == 38 || c >= 128 ||
+                (quote == 34 && c == 39) ||
+                (quote == 39 && c == 34)
+            if !ok { return false }
+            p.pos = p.pos + 1
+        }
+    }
+    if b == 35 {
+        // Hex color only: #rgb, #rgba, #rrggbb, #rrggbbaa.
+        let start = p.pos
+        p.pos = p.pos + 1
+        loop {
+            if p.pos >= p.src.len() { break }
+            let c = p.src.byte(p.pos)
+            let is_hex = (c >= 48 && c <= 57) ||
+                (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+            if !is_hex { break }
+            p.pos = p.pos + 1
+        }
+        let digits = p.pos - start - 1
+        return digits == 3 || digits == 4 || digits == 6 ||
+            digits == 8
+    }
+    let digit_start = (b >= 48 && b <= 57) ||
+        (b == 46 && p.pos + 1 < p.src.len() &&
+            p.src.byte(p.pos + 1) >= 48 &&
+            p.src.byte(p.pos + 1) <= 57) ||
+        ((b == 43 || b == 45) && p.pos + 1 < p.src.len() &&
+            ((p.src.byte(p.pos + 1) >= 48 &&
+              p.src.byte(p.pos + 1) <= 57) ||
+             (p.src.byte(p.pos + 1) == 46 &&
+              p.pos + 2 < p.src.len() &&
+              p.src.byte(p.pos + 2) >= 48 &&
+              p.src.byte(p.pos + 2) <= 57)))
+    if digit_start {
+        if b == 43 || b == 45 { p.pos = p.pos + 1 }
+        loop {
+            if p.pos >= p.src.len() { break }
+            let c = p.src.byte(p.pos)
+            if c >= 48 && c <= 57 {
+                p.pos = p.pos + 1
+            } else { break }
+        }
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 46 {
+            p.pos = p.pos + 1
+            loop {
+                if p.pos >= p.src.len() { break }
+                let c = p.src.byte(p.pos)
+                if c >= 48 && c <= 57 {
+                    p.pos = p.pos + 1
+                } else { break }
+            }
+        }
+        // Exponent, only when it is really one (1e3, not 1em).
+        if p.pos < p.src.len() &&
+            (p.src.byte(p.pos) == 101 || p.src.byte(p.pos) == 69) {
+            let j = p.pos + 1
+            if j < p.src.len() &&
+                (p.src.byte(j) == 43 || p.src.byte(j) == 45) {
+                j = j + 1
+            }
+            if j < p.src.len() && p.src.byte(j) >= 48 &&
+                p.src.byte(j) <= 57 {
+                p.pos = j
+                loop {
+                    if p.pos >= p.src.len() { break }
+                    let c = p.src.byte(p.pos)
+                    if c >= 48 && c <= 57 {
+                        p.pos = p.pos + 1
+                    } else { break }
+                }
+            }
+        }
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 37 {
+            p.pos = p.pos + 1
+            return true
+        }
+        // Optional unit identifier (px, em, fr, deg, s, ...).
+        if p.pos < p.src.len() &&
+            (is_alpha_byte(p.src.byte(p.pos)) ||
+             p.src.byte(p.pos) >= 128) {
+            loop {
+                if p.pos >= p.src.len() { break }
+                let c = p.src.byte(p.pos)
+                if is_alpha_byte(c) || (c >= 48 && c <= 57) ||
+                    c >= 128 {
+                    p.pos = p.pos + 1
+                } else { break }
+            }
+        }
+        return true
+    }
+    // Identifier, custom property, or allowlisted function.
+    let start = p.pos
+    if b == 45 {
+        p.pos = p.pos + 1
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 45 {
+            p.pos = p.pos + 1
+        }
+    }
+    if p.pos >= p.src.len() ||
+        (!is_alpha_byte(p.src.byte(p.pos)) &&
+         p.src.byte(p.pos) != 95 && p.src.byte(p.pos) < 128) {
+        return false
+    }
+    loop {
+        if p.pos >= p.src.len() { break }
+        let c = p.src.byte(p.pos)
+        if is_alpha_byte(c) || (c >= 48 && c <= 57) ||
+            c == 45 || c == 95 || c >= 128 {
+            p.pos = p.pos + 1
+        } else { break }
+    }
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 40 {
+        let name = case_map(p.src[start..p.pos].clone(), false)
+        if !css_value_function_allowed(name) { return false }
+        if depth >= 8 { return false }
+        p.pos = p.pos + 1
+        if !css_value_sequence(mut p, css_value_is_math(name),
+                depth + 1) {
+            return false
+        }
+        css_value_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 41 {
+            return false
+        }
+        p.pos = p.pos + 1
     }
     true
+}
+
+// A token sequence up to ")" or end of input.
+fn css_value_sequence(mut p: CssValueParser, in_math: bool, depth: u64) -> bool {
+    let tokens: u64 = 0
+    loop {
+        css_value_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) == 41 {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == 44 {
+            p.pos = p.pos + 1
+            continue
+        }
+        if b == 47 {
+            // Font/grid slash separator, never a comment or a
+            // protocol-relative authority.
+            if p.pos + 1 < p.src.len() &&
+                (p.src.byte(p.pos + 1) == 42 ||
+                 p.src.byte(p.pos + 1) == 47) {
+                return false
+            }
+            p.pos = p.pos + 1
+            continue
+        }
+        if in_math && (b == 43 || b == 42) {
+            p.pos = p.pos + 1
+            continue
+        }
+        if in_math && b == 45 &&
+            !(p.pos + 1 < p.src.len() &&
+              ((p.src.byte(p.pos + 1) >= 48 &&
+                p.src.byte(p.pos + 1) <= 57) ||
+               is_alpha_byte(p.src.byte(p.pos + 1)))) {
+            p.pos = p.pos + 1
+            continue
+        }
+        if !css_value_token(mut p, depth) { return false }
+        tokens = tokens + 1
+    }
+    tokens > 0
+}
+
+fn css_value_safe(raw: str) -> bool {
+    if raw.trim().is_empty() { return false }
+    let p = CssValueParser { src: raw.clone(), pos: 0 }
+    if !css_value_sequence(mut p, false, 0) { return false }
+    css_value_skip_ws(mut p)
+    p.pos >= p.src.len()
 }
 
 // ASCII base letter for a Latin-1 accented codepoint, 0 when none.
@@ -1590,7 +1961,7 @@ fn slugify(s: str) -> str {
             last_dash = true
         }
     }
-    let out = buf.to_str() ?? "".clone()
+    let out = bytes_to_str(buf)
     if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
 }
 
@@ -1645,19 +2016,13 @@ fn title_case_markup(s: str) -> str {
 }
 
 fn truncate_str(s: str, n: u64, end: str) -> str {
-    // Jinja-compatible leeway: strings up to n + 5 characters stay whole.
-    if char_count(s) <= n + 5 { return s.clone() }
-    let end_chars = char_count(end)
+    // Jinja-compatible leeway: strings up to n + 5 grapheme
+    // clusters stay whole, and the cut never splits a cluster.
+    if grapheme_count(s) <= n + 5 { return s.clone() }
+    let end_chars = grapheme_count(end)
     let keep = if n > end_chars { n - end_chars } else { n }
-    // Byte offset just past the `keep`-th character.
-    let cut: u64 = 0
-    let seen: u64 = 0
-    loop {
-        if cut >= s.len() || seen >= keep { break }
-        let decoded = decode_cp(s, cut)
-        cut = cut + decoded.1
-        seen = seen + 1
-    }
+    let bounds = grapheme_bounds(s)
+    let cut = if keep < bounds.len() { bounds[keep] } else { s.len() }
     let head = s[0..cut]
     let trimmed = head.trim_end()
     let sp = find_opt(trimmed, " ", 0)
@@ -1696,7 +2061,7 @@ fn number_format(v: Value, decimals: u64) -> str {
     loop {
         if j >= digits.len() { break }
         if j > 0 && (digits.len() - j) % 3 == 0 { grouped.push(",") }
-        grouped.push(digits[j..j + 1])
+        grouped.push(byte_str(digits.byte(j)))
         j = j + 1
     }
     let sign = if neg && scaled != 0 { "-" } else { "" }
@@ -1834,13 +2199,7 @@ fn reverse_value(v: Value) -> Value {
 }
 
 fn reverse_text(s: str) -> str {
-    let bounds = Vec.new<u64>()
-    let i: u64 = 0
-    loop {
-        if i > s.len() { break }
-        if s.is_char_boundary(i) { bounds.push(i) }
-        i = i + 1
-    }
+    let bounds = grapheme_bounds(s)
     let buf = std.bytes.Bytes.with_capacity(s.len())
     let j = bounds.len()
     loop {
@@ -1935,15 +2294,140 @@ fn unescape_entities(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
-// Codepoint for an entity body ("lt", "#39", "#x27"), or 0 when the
-// entity is unknown/invalid (left literal by the caller).
-fn entity_codepoint(body: str) -> u64 {
+// Codepoint for a named character reference, or 0 when unknown.
+// The punctuation/whitespace names matter for context checks
+// (a style attribute or meta keyword wearing &colon;/&lpar;),
+// the rest for visible-text correctness.
+fn entity_named_cp(body: str) -> u64 {
     if body == "lt" { return 60 }
     if body == "gt" { return 62 }
-    if body == "amp" { return 38 }
-    if body == "quot" { return 34 }
+    if body == "amp" || body == "AMP" { return 38 }
+    if body == "quot" || body == "QUOT" { return 34 }
     if body == "apos" { return 39 }
     if body == "nbsp" { return 160 }
+    if body == "Tab" { return 9 }
+    if body == "NewLine" { return 10 }
+    if body == "colon" { return 58 }
+    if body == "semi" { return 59 }
+    if body == "sol" { return 47 }
+    if body == "bsol" { return 92 }
+    if body == "lpar" { return 40 }
+    if body == "rpar" { return 41 }
+    if body == "comma" { return 44 }
+    if body == "period" { return 46 }
+    if body == "hyphen" || body == "dash" { return 45 }
+    if body == "lowbar" { return 95 }
+    if body == "equals" { return 61 }
+    if body == "plus" { return 43 }
+    if body == "ast" || body == "midast" { return 42 }
+    if body == "excl" { return 33 }
+    if body == "quest" { return 63 }
+    if body == "commat" { return 64 }
+    if body == "dollar" { return 36 }
+    if body == "percnt" { return 37 }
+    if body == "Hat" { return 94 }
+    if body == "grave" || body == "DiacriticalGrave" { return 96 }
+    if body == "lcub" || body == "lbrace" { return 123 }
+    if body == "rcub" || body == "rbrace" { return 125 }
+    if body == "lsqb" || body == "lbrack" { return 91 }
+    if body == "rsqb" || body == "rbrack" { return 93 }
+    if body == "verbar" || body == "vert" { return 124 }
+    if body == "num" { return 35 }
+    if body == "copy" || body == "COPY" { return 169 }
+    if body == "reg" || body == "REG" { return 174 }
+    if body == "trade" || body == "TRADE" { return 8482 }
+    if body == "hellip" { return 8230 }
+    if body == "mdash" { return 8212 }
+    if body == "ndash" { return 8211 }
+    if body == "lsquo" { return 8216 }
+    if body == "rsquo" { return 8217 }
+    if body == "ldquo" { return 8220 }
+    if body == "rdquo" { return 8221 }
+    if body == "laquo" { return 171 }
+    if body == "raquo" { return 187 }
+    if body == "deg" { return 176 }
+    if body == "plusmn" { return 177 }
+    if body == "times" { return 215 }
+    if body == "divide" { return 247 }
+    if body == "minus" { return 8722 }
+    if body == "infin" { return 8734 }
+    if body == "ne" { return 8800 }
+    if body == "le" { return 8804 }
+    if body == "ge" { return 8805 }
+    if body == "alpha" { return 945 }
+    if body == "beta" { return 946 }
+    if body == "gamma" { return 947 }
+    if body == "pi" { return 960 }
+    if body == "Omega" { return 937 }
+    if body == "euro" { return 8364 }
+    if body == "pound" { return 163 }
+    if body == "yen" { return 165 }
+    if body == "cent" { return 162 }
+    if body == "sect" { return 167 }
+    if body == "para" { return 182 }
+    if body == "middot" { return 183 }
+    if body == "bull" { return 8226 }
+    if body == "dagger" { return 8224 }
+    if body == "permil" { return 8240 }
+    if body == "prime" { return 8242 }
+    if body == "Prime" { return 8243 }
+    if body == "larr" { return 8592 }
+    if body == "uarr" { return 8593 }
+    if body == "rarr" { return 8594 }
+    if body == "darr" { return 8595 }
+    if body == "harr" { return 8596 }
+    if body == "check" || body == "checkmark" { return 10003 }
+    if body == "cross" { return 10007 }
+    if body == "star" || body == "starf" { return 9733 }
+    if body == "heart" || body == "hearts" { return 9829 }
+    0
+}
+
+// HTML numeric-reference remapping: 0, surrogates, and values
+// above U+10FFFF become U+FFFD, and C1 controls map through the
+// windows-1252 table, exactly as the HTML parser reads them.
+fn html_numeric_cp(value: u64) -> u64 {
+    if value == 0 || (value >= 55296 && value <= 57343) ||
+        value > 1114111 {
+        return 65533
+    }
+    if value == 128 { return 8364 }
+    if value == 130 { return 8218 }
+    if value == 131 { return 402 }
+    if value == 132 { return 8222 }
+    if value == 133 { return 8230 }
+    if value == 134 { return 8224 }
+    if value == 135 { return 8225 }
+    if value == 136 { return 710 }
+    if value == 137 { return 8240 }
+    if value == 138 { return 352 }
+    if value == 139 { return 8249 }
+    if value == 140 { return 338 }
+    if value == 142 { return 381 }
+    if value == 145 { return 8216 }
+    if value == 146 { return 8217 }
+    if value == 147 { return 8220 }
+    if value == 148 { return 8221 }
+    if value == 149 { return 8226 }
+    if value == 150 { return 8211 }
+    if value == 151 { return 8212 }
+    if value == 152 { return 732 }
+    if value == 153 { return 8482 }
+    if value == 154 { return 353 }
+    if value == 155 { return 8250 }
+    if value == 156 { return 339 }
+    if value == 158 { return 382 }
+    if value == 159 { return 376 }
+    value
+}
+
+// Codepoint for an entity body ("lt", "#39", "#x27"), or 0 when
+// the entity is unknown/invalid (left literal by the caller).
+// Numeric references of any length decode (leading zeros are
+// insignificant to the HTML parser).
+fn entity_codepoint(body: str) -> u64 {
+    let named = entity_named_cp(body)
+    if named > 0 { return named }
     if body.starts_with("#x") || body.starts_with("#X") {
         let digits = body[2..body.len()]
         if digits.is_empty() { return 0 }
@@ -1956,11 +2440,10 @@ fn entity_codepoint(body: str) -> u64 {
                 else if b >= 97 && b <= 102 { b.to_u64() - 87 }
                 else if b >= 65 && b <= 70 { b.to_u64() - 55 }
                 else { return 0 }
-            value = value * 16 + d
-            if value > 1114111 { return 0 }
+            if value <= 1114111 { value = value * 16 + d }
             j = j + 1
         }
-        return value
+        return html_numeric_cp(value)
     }
     if body.starts_with("#") {
         let digits = body[1..body.len()]
@@ -1971,85 +2454,27 @@ fn entity_codepoint(body: str) -> u64 {
             if j >= digits.len() { break }
             let b = digits.byte(j)
             if b < 48 || b > 57 { return 0 }
-            value = value * 10 + (b.to_u64() - 48)
-            if value > 1114111 { return 0 }
+            if value <= 1114111 { value = value * 10 + (b.to_u64() - 48) }
             j = j + 1
         }
-        return value
+        return html_numeric_cp(value)
     }
     0
 }
 
-// Replace with the output budget enforced BEFORE allocating the
-// result: count exact non-overlapping occurrences first, compute
-// the exact result length with overflow-safe arithmetic, and
-// refuse over-budget results instead of building them (a chained
-// replace could otherwise amplify a small string toward
-// gigabytes, and consuming the result with |length/|first would
-// bypass the rendered-output cap entirely). A no-match or
-// shrinking replace is judged by its exact result, not by a
-// worst-case bound, so large replacement strings that never land
-// are not refused.
-fn replace_capped(s: str, from: str, to: str) -> Result<str, str> {
-    let count: u64 = 0
-    let pos: u64 = 0
-    loop {
-        let found = find_opt(s, from, pos)
-        if found is .None { break }
-        let at = match found { .Some(idx) => idx, .None => pos }
-        count = count + 1
-        pos = at + from.len()
+fn int_from_text(s: str) -> Result<(Value, bool), str> {
+    let t = s.trim()
+    let exact: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+    if exact is .Some(n) { return .Ok((.Int(n), false)) }
+    let n = parse_f64_opt(t) ?? 0.0
+    if n != n || n >= 9223372036854775808.0 ||
+        n < -9223372036854775808.0 {
+        return .Err(overflow_error("int"))
     }
-    if count == 0 {
-        if s.len() > MAX_TEMPLATE_OUTPUT_BYTES {
-            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
-        }
-        return .Ok(s.clone())
-    }
-    if to.len() >= from.len() {
-        // Result is at least s.len() and grows by
-        // count * (to.len() - from.len()).
-        if s.len() > MAX_TEMPLATE_OUTPUT_BYTES {
-            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
-        }
-        let extra_per = to.len() - from.len()
-        if extra_per > 0 &&
-            count > (MAX_TEMPLATE_OUTPUT_BYTES - s.len()) / extra_per {
-            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
-        }
-    } else {
-        // Shrinking: exact result, and count * shrink <= s.len()
-        // because every occurrence lies inside s, so no overflow.
-        let result_len = s.len() - count * (from.len() - to.len())
-        if result_len > MAX_TEMPLATE_OUTPUT_BYTES {
-            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
-        }
-    }
-    .Ok(s.replace(from, to))
+    .Ok((.Int(n.to_i64()), false))
 }
 
 fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
-    let r = apply_filter_inner(e, ctx, mut stack, mut env, v, filter)
-    if r is .Err(msg) { return .Err(msg.clone()) }
-    let pair = match r { .Ok(x) => x, .Err(_) => (Value.Null, false) }
-    // Intermediate-string budget: no filter may hand the next
-    // stage a string past the output cap. Replace/join check
-    // before allocating (unbounded amplification); the remaining
-    // filters amplify by a bounded factor, so checking the
-    // result here keeps every chain step within a small multiple
-    // of the cap instead of compounding without limit.
-    let result_len = match pair.0 {
-        .Text(t) => t.len(),
-        .Safe(t) => t.len(),
-        _ => 0,
-    }
-    if result_len > MAX_TEMPLATE_OUTPUT_BYTES {
-        return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
-    }
-    .Ok(pair)
-}
-
-fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
     let was_safe = is_safe(v)
     match filter {
         .Raw => {
@@ -2083,14 +2508,14 @@ fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>
             if was_safe {
                 let vis = visible_text(display(v))
                 if vis.is_empty() { return .Ok((.Text("".clone()), false)) }
-                let vend = first_char_end(vis)
+                let vend = first_grapheme_end(vis)
                 let vhead = case_map(vis[0..vend].clone(), true)
                 let vtail = case_map(vis[vend..vis.len()].clone(), false)
                 return .Ok((.Text("${vhead}${vtail}"), false))
             }
             let s = display(v)
             if s.is_empty() { return .Ok((v.clone(), was_safe)) }
-            let end = first_char_end(s)
+            let end = first_grapheme_end(s)
             let head = case_map(s[0..end].clone(), true)
             let tail = if was_safe {
                 case_map_markup(s[end..s.len()].clone(), false)
@@ -2158,25 +2583,6 @@ fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>
                 .Text(t) => { for x in char_values(t) { parts.push(escape_value(x)) } },
                 .Safe(t) => { for x in char_values(t) { parts.push(escape_value(x)) } },
                 _ => return .Err("join needs a list, map, or string".clone()),
-            }
-            // Same pre-allocation budget as replace: a long list
-            // with a large separator must not build an over-cap
-            // string just to have the output check refuse it.
-            let joined_len: u64 = 0
-            let part_index: u64 = 0
-            loop {
-                if part_index >= parts.len() { break }
-                if part_index > 0 {
-                    if sep.len() > MAX_TEMPLATE_OUTPUT_BYTES - joined_len {
-                        return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
-                    }
-                    joined_len = joined_len + sep.len()
-                }
-                if parts[part_index].len() > MAX_TEMPLATE_OUTPUT_BYTES - joined_len {
-                    return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
-                }
-                joined_len = joined_len + parts[part_index].len()
-                part_index = part_index + 1
             }
             .Ok((.Safe(std.text.join(parts, sep)), true))
         },
@@ -2308,10 +2714,7 @@ fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>
             if from.is_empty() {
                 return .Err("replace needs a non-empty search string".clone())
             }
-            let replaced = replace_capped(display(v), from, to)
-            if replaced is .Err(msg) { return .Err(msg.clone()) }
-            let replaced_text = match replaced { .Ok(t) => t, .Err(_) => "".clone() }
-            .Ok((text_or_safe(replaced_text, was_safe), was_safe))
+            .Ok((text_or_safe(display(v).replace(from, to), was_safe), was_safe))
         },
         .First => match v {
             .List(xs) => {
@@ -2341,7 +2744,11 @@ fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>
             _ => .Ok((reverse_value(v), false)),
         },
         .Abs => match v {
-            .Int(n) => .Ok((.Int(if n < 0 { 0 - n } else { n }), false)),
+            .Int(n) => if n == i64_min() {
+                .Err(overflow_error("abs"))
+            } else {
+                .Ok((.Int(if n < 0 { 0 - n } else { n }), false))
+            },
             .Float(f) => .Ok((.Float(if f < 0.0 { 0.0 - f } else { f }), false)),
             _ => if env.strict {
                 .Err("abs filter needs a number".clone())
@@ -2349,9 +2756,23 @@ fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>
                 .Ok((.Int(0), false))
             },
         },
-        .IntConv => {
-            let n = to_number(v) ?? 0.0
-            .Ok((.Int(n.to_i64()), false))
+        .IntConv => match v {
+            // An i64 stays exact; routing it through f64 would
+            // round 9007199254740993 to ...992. Integer text
+            // parses exactly too; other forms must land inside
+            // the i64 range or the conversion is an error.
+            .Int(n) => .Ok((.Int(n), false)),
+            .Text(s) => int_from_text(s),
+            .Safe(s) => int_from_text(s),
+            _ => {
+                let n = to_number(v) ?? 0.0
+                if n != n || n >= 9223372036854775808.0 ||
+                    n < -9223372036854775808.0 {
+                    .Err(overflow_error("int"))
+                } else {
+                    .Ok((.Int(n.to_i64()), false))
+                }
+            },
         },
         .FloatConv => .Ok((.Float(to_number(v) ?? 0.0), false)),
         .StringConv => .Ok((text_or_safe(display(v), was_safe), was_safe)),
@@ -2390,7 +2811,15 @@ fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>
                 for x in xs {
                     total = total + (to_number(x) ?? 0.0)
                     match x {
-                        .Int(n) => { total_int = total_int + n },
+                        .Int(n) => {
+                            let next = checked_add(total_int, n)
+                            if next is .None {
+                                return .Err(overflow_error("sum"))
+                            }
+                            total_int = match next {
+                                .Some(v) => v, .None => 0,
+                            }
+                        },
                         _ => { all_int = false },
                     }
                 }
@@ -2425,12 +2854,13 @@ fn text_or_safe(s: str, safe_flag: bool) -> Value {
 
 fn first_char_value(s: str, safe_flag: bool) -> Value {
     if s.is_empty() { return .Null }
-    text_or_safe(s[0..first_char_end(s)].clone(), safe_flag)
+    text_or_safe(s[0..first_grapheme_end(s)].clone(), safe_flag)
 }
 
 fn last_char_value(s: str, safe_flag: bool) -> Value {
     if s.is_empty() { return .Null }
-    let start = s.floor_char_boundary(s.len() - 1)
+    let bounds = grapheme_bounds(s)
+    let start = bounds[bounds.len() - 2]
     text_or_safe(s[start..s.len()].clone(), safe_flag)
 }
 
@@ -2438,12 +2868,12 @@ fn char_values(s: str) -> Vec<Value> { char_values_safe(s, false) }
 
 fn char_values_safe(s: str, safe_flag: bool) -> Vec<Value> {
     let out = Vec.new<Value>()
+    let bounds = grapheme_bounds(s)
     let i: u64 = 0
     loop {
-        if i >= s.len() { break }
-        let decoded = decode_cp(s, i)
-        out.push(text_or_safe(s[i..i + decoded.1].clone(), safe_flag))
-        i = i + decoded.1
+        if i + 1 >= bounds.len() { break }
+        out.push(text_or_safe(s[bounds[i]..bounds[i + 1]].clone(), safe_flag))
+        i = i + 1
     }
     out
 }
@@ -3258,9 +3688,30 @@ fn expr_number(mut p: ExprParser) -> Expr {
     }
     let text = p.src[start..p.pos].clone()
     if is_float {
-        return .Lit(.Float(std.num.parse_f64(text) ?? 0.0))
+        let parsed: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+        if parsed is .None {
+            p.failed = true
+            p.message = "float literal is outside the f64 range: ${text}".clone()
+            return .Lit(.Float(0.0))
+        }
+        let value = parsed ?? 0.0
+        if value != value || value > 1.7976931348623157e308 ||
+            value < -1.7976931348623157e308 {
+            p.failed = true
+            p.message = "float literal is outside the f64 range: ${text}".clone()
+            return .Lit(.Float(0.0))
+        }
+        return .Lit(.Float(value))
     }
-    .Lit(.Int(std.num.parse_i64(text) ?? 0))
+    let parsed_int: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+    if parsed_int is .None {
+        // Never a silent 0: an out-of-range integer literal is a
+        // parse error (write -9223372036854775807 - 1 for i64 min).
+        p.failed = true
+        p.message = "integer literal is outside the i64 range: ${text}".clone()
+        return .Lit(.Int(0))
+    }
+    .Lit(.Int(parsed_int ?? 0))
 }
 
 // ---------- expression evaluation ----------
@@ -3581,6 +4032,41 @@ fn concat_values(a: Value, b: Value) -> Result<Value, str> {
     .Ok(.Text(joined))
 }
 
+// Checked i64 arithmetic: overflow is a render error, never a
+// trap (Blood traps on overflow) and never a silent wrap.
+fn i64_max() -> i64 { 9223372036854775807 }
+fn i64_min() -> i64 { -9223372036854775807 - 1 }
+
+fn checked_add(x: i64, y: i64) -> Option<i64> {
+    if y > 0 && x > i64_max() - y { return .None }
+    if y < 0 && x < i64_min() - y { return .None }
+    .Some(x + y)
+}
+
+fn checked_sub(x: i64, y: i64) -> Option<i64> {
+    if y < 0 && x > i64_max() + y { return .None }
+    if y > 0 && x < i64_min() + y { return .None }
+    .Some(x - y)
+}
+
+fn checked_mul(x: i64, y: i64) -> Option<i64> {
+    if x == 0 || y == 0 { return .Some(0) }
+    if x == -1 && y == i64_min() { return .None }
+    if y == -1 && x == i64_min() { return .None }
+    if x > 0 {
+        if y > 0 {
+            if x > i64_max() / y { return .None }
+        } else if y < i64_min() / x { return .None }
+    } else if y > 0 {
+        if x < i64_min() / y { return .None }
+    } else if x < i64_max() / y { return .None }
+    .Some(x * y)
+}
+
+fn overflow_error(op: str) -> str {
+    "integer overflow in ${op}: result is outside the i64 range"
+}
+
 fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, op: str, parts: Vec<Expr>) -> Result<Value, str> {
     if op == "?:" {
         let cond = eval_expr(e, ctx, mut stack, mut env, parts[1])
@@ -3628,15 +4114,30 @@ fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env:
     let xi = match a { .Int(n) => n, _ => 0 }
     let yi = match b { .Int(n) => n, _ => 0 }
     if op == "+" {
-        if both_int { return .Ok(.Int(xi + yi)) }
+        if both_int {
+            return match checked_add(xi, yi) {
+                .Some(v) => .Ok(.Int(v)),
+                .None => .Err(overflow_error("+")),
+            }
+        }
         return .Ok(.Float(xv + yv))
     }
     if op == "-" {
-        if both_int { return .Ok(.Int(xi - yi)) }
+        if both_int {
+            return match checked_sub(xi, yi) {
+                .Some(v) => .Ok(.Int(v)),
+                .None => .Err(overflow_error("-")),
+            }
+        }
         return .Ok(.Float(xv - yv))
     }
     if op == "*" {
-        if both_int { return .Ok(.Int(xi * yi)) }
+        if both_int {
+            return match checked_mul(xi, yi) {
+                .Some(v) => .Ok(.Int(v)),
+                .None => .Err(overflow_error("*")),
+            }
+        }
         return .Ok(.Float(xv * yv))
     }
     if op == "/" {
@@ -3644,15 +4145,46 @@ fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env:
         return .Ok(.Float(xv / yv))
     }
     if op == "//" {
+        if both_int {
+            // Exact i64 floor division; routing through f64
+            // would round 9007199254740993 // 1 down to ...992.
+            if yi == 0 { return .Err("division by zero".clone()) }
+            if xi == i64_min() && yi == -1 {
+                return .Err(overflow_error("//"))
+            }
+            let q = xi / yi
+            let r = xi % yi
+            let floored = if r != 0 && ((r < 0) != (yi < 0)) {
+                q - 1
+            } else {
+                q
+            }
+            return .Ok(.Int(floored))
+        }
         if yv == 0.0 { return .Err("division by zero".clone()) }
         let q = xv / yv
+        if q != q || q >= 9223372036854775808.0 ||
+            q < -9223372036854775808.0 {
+            return .Err(overflow_error("//"))
+        }
         let floored = if q >= 0.0 { q.to_i64() } else if q == q.to_i64().to_f64() { q.to_i64() } else { q.to_i64() - 1 }
         return .Ok(.Int(floored))
     }
     if op == "%" {
+        if both_int {
+            if yi == 0 { return .Err("division by zero".clone()) }
+            // x % -1 is 0 for every x; the raw operator traps
+            // on i64::MIN % -1 because the quotient overflows.
+            if yi == -1 { return .Ok(.Int(0)) }
+            return .Ok(.Int(xi % yi))
+        }
         if yv == 0.0 { return .Err("division by zero".clone()) }
-        if both_int { return .Ok(.Int(xi % yi)) }
-        let q = (xv / yv).to_i64()
+        let qf = xv / yv
+        if qf != qf || qf >= 9223372036854775808.0 ||
+            qf < -9223372036854775808.0 {
+            return .Err(overflow_error("%"))
+        }
+        let q = qf.to_i64()
         return .Ok(.Float(xv - q.to_f64() * yv))
     }
     if op == "**" {
@@ -3661,6 +4193,21 @@ fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env:
         }
         if xv == 0.0 && yv < 0.0 {
             return .Err("division by zero".clone())
+        }
+        if both_int && yi >= 0 {
+            // Exact i64 power with checked multiplication.
+            let acc: i64 = 1
+            let i: i64 = 0
+            loop {
+                if i >= yi { break }
+                let next = checked_mul(acc, xi)
+                if next is .None {
+                    return .Err(overflow_error("**"))
+                }
+                acc = match next { .Some(v) => v, .None => 0 }
+                i = i + 1
+            }
+            return .Ok(.Int(acc))
         }
         let result: f64 = 1.0
         let exp = yv.to_i64()
@@ -3679,7 +4226,6 @@ fn eval_bin(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env:
                 i = i + 1
             }
         }
-        if both_int && exp >= 0 { return .Ok(.Int(result.to_i64())) }
         return .Ok(.Float(result))
     }
     .Err("unknown operator: ${op}")
@@ -3802,7 +4348,7 @@ fn name_encode(raw: str) -> str {
         }
         i = i + decoded.1
     }
-    buf.to_str() ?? "".clone()
+    bytes_to_str(buf)
 }
 
 fn dangerous_name(ctx_code: u64, lower: str) -> bool {
@@ -3831,7 +4377,146 @@ fn dangerous_name(ctx_code: u64, lower: str) -> bool {
         lower == "charset" || lower == "is"
 }
 
+// URL assembly guard: a fragment that is safe alone can assemble
+// a scheme or authority with its literal neighbours
+// (href="{{ x }}:alert(1)" with x="javascript",
+// href="/{{ x }}" with x="/evil.example", two outputs "/" +
+// "/evil.example"). The lint walk annotates such fragments with
+// assembly context codes 40-60 (base url/meta/css-url context
+// plus colon risk, slash risk, or both); the writer then
+// percent-encodes a leading slash/backslash run and/or appends
+// %3A to a bare scheme-shaped token, so the assembled value can
+// never become javascript:/data:/protocol-relative. A whole-url
+// value followed by its closing quote keeps its plain context
+// code and is untouched.
+fn scheme_shaped(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    if !is_alpha_byte(t.byte(0)) { return false }
+    let i: u64 = 0
+    loop {
+        if i >= t.len() { break }
+        let b = t.byte(i)
+        if b == 9 || b == 10 || b == 13 {
+            // Browsers strip these inside a scheme.
+        } else if is_alpha_byte(b) || (b >= 48 && b <= 57) ||
+            b == 43 || b == 45 || b == 46 {
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn url_assembly_guard(rendered: str, risk: u64) -> str {
+    if risk == 0 { return rendered.clone() }
+    let out = rendered.clone()
+    if risk == 2 || risk == 3 {
+        let i: u64 = 0
+        loop {
+            if i >= out.len() { break }
+            let b = out.byte(i)
+            if b != 47 && b != 92 { break }
+            i = i + 1
+        }
+        if i > 0 {
+            let encoded = "".clone()
+            let j: u64 = 0
+            loop {
+                if j >= i { break }
+                encoded.push(if out.byte(j) == 47 { "%2F" } else { "%5C" })
+                j = j + 1
+            }
+            out = "${encoded}${out[i..out.len()]}"
+        }
+    }
+    if (risk == 1 || risk == 3) && scheme_shaped(out) {
+        out = "${out}%3A"
+    }
+    out
+}
+
+// (base context, assembly risk) for an annotated context code.
+fn assembly_base_risk(ctx_code: u64) -> (u64, u64) {
+    if ctx_code < 40 || ctx_code > 60 { return (ctx_code, 0) }
+    let group = (ctx_code - 40) / 3
+    let risk = (ctx_code - 40) % 3 + 1
+    let base: u64 = if group == 0 { 10 } else if group == 1 { 11 }
+        else if group == 2 { 20 } else if group == 3 { 21 }
+        else if group == 4 { 23 } else if group == 5 { 29 }
+        else { 31 }
+    (base, risk)
+}
+
+fn assembly_ctx_code(base: u64, risk: u64) -> u64 {
+    if risk == 0 { return base }
+    let group = if base == 10 { 0 } else if base == 11 { 1 }
+        else if base == 20 { 2 } else if base == 21 { 3 }
+        else if base == 23 { 4 } else if base == 29 { 5 }
+        else if base == 31 { 6 } else { return base }
+    40 + group * 3 + (risk - 1)
+}
+
+// Escape raw markup-significant characters while preserving
+// existing character references. |escape is a no-op on a Safe
+// value, so in a quoted attribute / RCDATA / foreign text the
+// writer cannot trust that a Safe string was ever escaped for
+// this context: a raw quote or </title> inside it must be
+// encoded, while an already-encoded &quot; / &lt; (which the
+// parser decodes inside the value, never as a breakout) must
+// not be double-encoded.
+fn escape_preserving_entities(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 38 {
+            let j = i + 1
+            if j < s.len() && s.byte(j) == 35 {
+                j = j + 1
+                if j < s.len() && (s.byte(j) == 120 || s.byte(j) == 88) {
+                    j = j + 1
+                }
+            }
+            let name_start = j
+            loop {
+                if j >= s.len() || j > i + 34 { break }
+                let c = s.byte(j)
+                let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+                    (c >= 97 && c <= 122)
+                if !ok { break }
+                j = j + 1
+            }
+            if j > name_start && j < s.len() && s.byte(j) == 59 {
+                let end = j + 1
+                out.push_str(s[i..end])
+                i = j + 1
+                continue
+            }
+            out.push_str("&amp;")
+            i = i + 1
+            continue
+        }
+        if b == 60 { out.push_str("&lt;") }
+        else if b == 62 { out.push_str("&gt;") }
+        else if b == 34 { out.push_str("&quot;") }
+        else if b == 39 { out.push_str("&#39;") }
+        else {
+            // Copy one whole UTF-8 character, never a lone byte.
+            let width = decode_cp(s, i).1
+            out.push_str(s[i..i + width])
+            i = i + width
+            continue
+        }
+        i = i + 1
+    }
+}
+
 fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64, explicit: u64) {
+    let assembly = assembly_base_risk(ctx_code)
+    let assembly_risk = assembly.1
+    let ctx_code = assembly.0
     if ctx_code == 0 || explicit == 1 {
         write_value(mut out, v, raw)
         return
@@ -3885,12 +4570,12 @@ fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64
         return
     }
     if ctx_code == 20 || ctx_code == 21 {
-        let rendered = if explicit == 7 || explicit == 8 ||
+        let rendered = url_assembly_guard(if explicit == 7 || explicit == 8 ||
             explicit == 10 {
             d.clone()
         } else {
             meta_content_value(d)
-        }
+        }, assembly_risk)
         if ctx_code == 20 {
             escape_into(mut out, rendered)
         } else {
@@ -3900,9 +4585,11 @@ fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64
     }
     if ctx_code == 4 || ctx_code == 12 || ctx_code == 15 ||
         ctx_code == 23 || ctx_code == 24 || ctx_code == 29 ||
-        ctx_code == 30 || ctx_code == 31 || ctx_code == 32 {
+        ctx_code == 30 || ctx_code == 31 || ctx_code == 32 ||
+        ctx_code == 33 || ctx_code == 34 {
         let in_element = ctx_code == 4 || ctx_code == 23 ||
-            ctx_code == 24
+            ctx_code == 24 || ctx_code == 33 || ctx_code == 34
+        let selector_ctx = ctx_code == 33 || ctx_code == 34
         let unquoted = ctx_code == 15 || ctx_code == 31 ||
             ctx_code == 32
         let url_ctx = ctx_code == 23 || ctx_code == 29 ||
@@ -3929,11 +4616,20 @@ fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64
             }
         } else if explicit == 6 || explicit == 9 {
             d.clone()
+        } else if selector_ctx {
+            // A plain value in selector position is selector
+            // injection (".a:hover", "div"), however inert it
+            // would be as a declaration value, and CSS-escaping
+            // an identifier still yields that selector. The
+            // compat floor is an inert placeholder; authors use
+            // |cssident for a deliberate selector component.
+            "\\23 ".clone()
         } else if css_value_safe(d) {
             d.clone()
         } else {
             css_escape(d)
         }
+        let rendered = url_assembly_guard(rendered, assembly_risk)
         if in_element {
             out.push_str(rendered)
         } else if unquoted {
@@ -3944,12 +4640,12 @@ fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64
         return
     }
     if ctx_code == 10 || ctx_code == 11 {
-        let rendered = if explicit == 7 || explicit == 8 ||
+        let rendered = url_assembly_guard(if explicit == 7 || explicit == 8 ||
             explicit == 10 {
             d.clone()
         } else {
             safe_url(d)
-        }
+        }, assembly_risk)
         if ctx_code == 10 {
             escape_into(mut out, rendered)
         } else {
@@ -3968,10 +4664,13 @@ fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64
     if (explicit == 2 || explicit == 4 || explicit == 5) &&
         is_safe(v) &&
         (ctx_code == 1 || ctx_code == 5 || ctx_code == 16) {
-        // Already encoded for a quoted attribute / RCDATA /
-        // foreign text: the entities decode to the intended
-        // value there and cannot break out.
-        write_value(mut out, v, true)
+        // Encoded forms (|attr / |srcdoc) and |escape reach
+        // here as Safe, but |escape is a no-op on Safe input, so
+        // the string may still hold a raw quote or RCDATA
+        // closer. Encode raw significant characters, preserve
+        // existing entities (they decode inside the value and
+        // cannot break out), never emit the string verbatim.
+        escape_preserving_entities(mut out, d)
         return
     }
     escape_into(mut out, d)
@@ -3984,6 +4683,25 @@ fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64
 // 10 = a numeric filter, 0 = anything else.
 fn expr_explicit(expr: Expr) -> u64 {
     let codes = expr_filter_codes(expr)
+    let last = last_code(codes)
+    if last == 1 { return 1 }
+    if last == 3 { return 2 }
+    if last == 6 || last == 7 { return 3 }
+    if last == 2 { return 4 }
+    if last == 11 { return 5 }
+    if last == 8 || last == 9 { return 6 }
+    if last == 4 || last == 5 { return 7 }
+    if last == 12 { return 8 }
+    if last == 10 { return 9 }
+    if is_numeric_code(last) { return 10 }
+    0
+}
+
+// Same explicit-encoding classification for a filter block's
+// filter chain.
+fn filters_explicit(filters: Vec<Filter>) -> u64 {
+    let codes = Vec.new<u64>()
+    for f in filters { codes.push(filter_code(f)) }
     let last = last_code(codes)
     if last == 1 { return 1 }
     if last == 3 { return 2 }
@@ -4080,7 +4798,7 @@ fn render_super(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
     env.supers.truncate(env.supers.len() - 1)
     env.macros = saved_macros
     if r is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(buf.to_str() ?? "".clone())
+    .Ok(bytes_to_str(buf))
 }
 
 fn render_macro_call(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, name: str, args: Vec<(str, Expr)>) -> Result<str, str> {
@@ -4247,7 +4965,7 @@ fn render_macro_call(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>,
     env.protected = saved_protected
     env.context_hidden = saved_hidden
     if r is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(buf.to_str() ?? "".clone())
+    .Ok(bytes_to_str(buf))
 }
 
 // Render a call block's body in the scope where the call was written.
@@ -4324,7 +5042,7 @@ fn render_caller(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut
     env.macros = saved_macros
     env.context_hidden = saved_hidden
     if r is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(buf.to_str() ?? "".clone())
+    .Ok(bytes_to_str(buf))
 }
 
 // ---------- template parsing (once, at compile time) ----------
@@ -4497,6 +5215,10 @@ struct HtmlState {
     // first output node (capped), for proven URL components.
     value_prefix: str
     value_outputs: u64
+    // 1 when the literal value overflowed the prefix cap or held
+    // a non-ASCII byte, so its full keyword value is unknown and
+    // keyword checks must fail closed instead of guessing.
+    value_truncated: u64
     raw_tag: str
     aux: u64
     // Relevant open elements: svg/math and HTML integration points.
@@ -4523,7 +5245,7 @@ struct HtmlState {
     // tag closes and the http-equiv value is known.
     meta_pending: u64
     meta_violation: u64
-    // Lowercased, whitespace-stripped tail of the literal CSS in
+    // Literal tail of the literal CSS in
     // the current style element/attribute, for url()/@import and
     // expression()/behavior sub-contexts.
     css_tail: str
@@ -4532,7 +5254,8 @@ struct HtmlState {
 fn html_fresh() -> HtmlState {
     HtmlState {
         mode: 0, tag: "".clone(), attr: "".clone(), quote: 0,
-        value_prefix: "".clone(), value_outputs: 0, raw_tag: "".clone(),
+        value_prefix: "".clone(), value_outputs: 0, value_truncated: 0,
+        raw_tag: "".clone(),
         aux: 0, stack: Vec.new<str>(), alts: Vec.new<HtmlState>(),
         sub: 0, open_prog: 0, aux2: 0, slash: 0, end_tag: 0,
         tag_attrs: Vec.new<str>(), tag_dyn_attrs: Vec.new<str>(),
@@ -4545,6 +5268,18 @@ fn byte_str(b: u8) -> str {
     let buf = std.bytes.Bytes.with_capacity(1)
     buf.push_byte(b)
     buf.to_str() ?? " ".clone()
+}
+
+// Attribute-value prefix bytes keep tab/LF/CR as themselves:
+// the URL parser strips them anywhere, so "/\t" is a slash
+// prefix while "/ " is not, and folding both to a space in
+// the recorded prefix would hide that difference from the
+// assembly analysis.
+fn value_prefix_byte(b: u8) -> str {
+    if b == 9 { return "\t".clone() }
+    if b == 10 { return "\n".clone() }
+    if b == 13 { return "\r".clone() }
+    byte_str(b)
 }
 
 fn lower_byte(b: u8) -> u8 {
@@ -4631,56 +5366,117 @@ fn normalize_attr_value(raw: str) -> str {
     loop {
         if i >= raw.len() { break }
         let b = raw.byte(i)
-        if b == 38 {
-            let semi = find_opt(raw, ";", i)
-            if semi is .Some(end) && end > i + 1 && end - i <= 10 {
-                let body = raw[i + 1..end]
-                let decoded = "".clone()
-                if body == "amp" { decoded = "&".clone() }
-                else if body == "lt" { decoded = "<".clone() }
-                else if body == "gt" { decoded = ">".clone() }
-                else if body == "quot" { decoded = "\"".clone() }
-                else if body == "apos" { decoded = "'".clone() }
-                else if body == "nbsp" { decoded = " ".clone() }
-                else if body.starts_with("#x") || body.starts_with("#X") {
-                    let n: u64 = 0
-                    let ok = body.len() > 2
-                    let j: u64 = 2
-                    loop {
-                        if j >= body.len() { break }
-                        let d = body.byte(j)
-                        let v: u64 = 99
-                        if d >= 48 && d <= 57 { v = (d - 48).to_u64() }
-                        else if d >= 97 && d <= 102 { v = (d - 87).to_u64() }
-                        else if d >= 65 && d <= 70 { v = (d - 55).to_u64() }
-                        if v > 15 { ok = false } else { n = n * 16 + v }
-                        j = j + 1
-                    }
-                    if ok && n > 0 && n < 128 { decoded = byte_str(n.to_u8()) }
-                } else if body.starts_with("#") {
-                    let n: u64 = 0
-                    let ok = body.len() > 1
-                    let j: u64 = 1
-                    loop {
-                        if j >= body.len() { break }
-                        let d = body.byte(j)
-                        if d < 48 || d > 57 { ok = false }
-                        else { n = n * 10 + (d - 48).to_u64() }
-                        j = j + 1
-                    }
-                    if ok && n > 0 && n < 128 { decoded = byte_str(n.to_u8()) }
+        if b == 38 && i + 1 < raw.len() {
+            // Numeric reference of any length, with or without
+            // the semicolon: "content-security-polic&#0000000121;"
+            // is the CSP keyword to the HTML parser.
+            if raw.byte(i + 1) == 35 {
+                let j = i + 2
+                let hex = j < raw.len() &&
+                    (raw.byte(j) == 120 || raw.byte(j) == 88)
+                if hex { j = j + 1 }
+                let digits_start = j
+                loop {
+                    if j >= raw.len() { break }
+                    let d = raw.byte(j)
+                    let is_digit = (d >= 48 && d <= 57) ||
+                        (hex && ((d >= 97 && d <= 102) ||
+                                 (d >= 65 && d <= 70)))
+                    if !is_digit { break }
+                    j = j + 1
                 }
-                if !decoded.is_empty() {
-                    buf.push_str(decoded)
+                if j > digits_start {
+                    let cp = entity_codepoint(raw[i + 1..j])
+                    if cp == 160 {
+                        buf.push_byte(32)
+                    } else if cp > 0 && cp < 128 {
+                        buf.push_byte(lower_byte(cp.to_u8()))
+                    } else {
+                        buf.push_byte(1)
+                    }
+                    i = if j < raw.len() && raw.byte(j) == 59 {
+                        j + 1
+                    } else {
+                        j
+                    }
+                    continue
+                }
+            }
+            // Named reference with a semicolon; an unknown name is
+            // the fail-closed marker, never a guessed keyword.
+            let semi = find_opt(raw, ";", i)
+            if semi is .Some(end) && end > i + 1 && end - i <= 40 {
+                let body = raw[i + 1..end]
+                let cp = entity_named_cp(body)
+                if cp == 160 {
+                    buf.push_byte(32)
+                    i = end + 1
+                    continue
+                }
+                if cp > 0 && cp < 128 {
+                    buf.push_byte(lower_byte(cp.to_u8()))
+                    i = end + 1
+                    continue
+                }
+                if cp >= 128 {
+                    buf.push_byte(1)
+                    i = end + 1
+                    continue
+                }
+                let all_name = true
+                let k: u64 = 0
+                loop {
+                    if k >= body.len() { break }
+                    if !is_alpha_byte(body.byte(k)) &&
+                        !(body.byte(k) >= 48 && body.byte(k) <= 57) {
+                        all_name = false
+                    }
+                    k = k + 1
+                }
+                if all_name {
+                    buf.push_byte(1)
                     i = end + 1
                     continue
                 }
             }
+            // Legacy named references without a semicolon decode
+            // in an attribute only when not followed by an
+            // alphanumeric or "=".
+            let legacy = Vec.new<str>()
+            legacy.push("amp".clone())
+            legacy.push("lt".clone())
+            legacy.push("gt".clone())
+            legacy.push("quot".clone())
+            legacy.push("copy".clone())
+            legacy.push("reg".clone())
+            legacy.push("nbsp".clone())
+            let matched = false
+            for name in legacy {
+                if !matched && raw[i + 1..raw.len()].starts_with(name) {
+                    let after = i + 1 + name.len()
+                    let blocked = after < raw.len() &&
+                        (is_alpha_byte(raw.byte(after)) ||
+                         (raw.byte(after) >= 48 &&
+                          raw.byte(after) <= 57) ||
+                         raw.byte(after) == 61)
+                    if !blocked {
+                        let cp = entity_named_cp(name)
+                        if cp == 160 {
+                            buf.push_byte(32)
+                        } else {
+                            buf.push_byte(lower_byte(cp.to_u8()))
+                        }
+                        i = after
+                        matched = true
+                    }
+                }
+            }
+            if matched { continue }
         }
         buf.push_byte(lower_byte(b))
         i = i + 1
     }
-    buf.to_str() ?? "".clone()
+    bytes_to_str(buf)
 }
 
 // Record the attribute whose value just ended on the tag being
@@ -4697,7 +5493,12 @@ fn record_tag_attr(mut st: HtmlState) {
     if st.value_outputs > 0 {
         st.tag_dyn_attrs.push(st.attr.clone())
     } else {
-        st.tag_attrs.push("${st.attr}=${normalize_attr_value(st.value_prefix)}")
+        let recorded = if st.value_truncated == 1 {
+            "\u{1}unknown"
+        } else {
+            normalize_attr_value(st.value_prefix)
+        }
+        st.tag_attrs.push("${st.attr}=${recorded}")
     }
 }
 
@@ -4725,6 +5526,9 @@ fn tag_attr_present(st: HtmlState, name: str) -> bool {
 // document mode, default-style selects a stylesheet by title, and
 // set-cookie was a cookie sink in older engines.
 fn sensitive_http_equiv(raw_value: str) -> bool {
+    // An undecodable/truncated keyword value is treated as
+    // sensitive: guessing "ordinary meta" is the unsafe direction.
+    if raw_value.contains("\u{1}") { return true }
     let value = raw_value.trim()
     value == "refresh" || value == "content-security-policy" ||
         value == "content-security-policy-report-only" ||
@@ -4733,11 +5537,55 @@ fn sensitive_http_equiv(raw_value: str) -> bool {
 }
 
 // Append one literal CSS byte to the sub-context tail.
+// Whitespace is kept (as a space): it terminates CSS escapes
+// ("\62 ehavior" is behavior, "\62e..." is not), so stripping
+// it would desync the classifier from the CSS parser.
 fn css_tail_push(mut st: HtmlState, b: u8) {
-    if is_ws(b) { return }
-    st.css_tail.push(byte_str(lower_byte(b)))
+    // Case is preserved: named character references are
+    // case-sensitive (&Tab; decodes, &tab; does not);
+    // css_normalize folds case after decoding.
+    st.css_tail.push(byte_str(b))
     if st.css_tail.len() > 512 {
-        st.css_tail = st.css_tail[st.css_tail.len() - 256..st.css_tail.len()].clone()
+        // Truncating the tail must not lose the opener that
+        // classifies the position: a long url()/expression()/
+        // behavior value would otherwise reclassify as ordinary
+        // CSS once the opener fell out of the window. Keep a
+        // synthetic marker for the classified context (and for
+        // an open comment/string/brace) ahead of the retained
+        // tail; later literal closers still close it.
+        let in_attr = st.mode != 9
+        let normalized = css_normalize(st.css_tail, in_attr)
+        let kind = css_kind_normalized(normalized.0, normalized.1)
+        let marker = "".clone()
+        if normalized.1 == 1 {
+            marker = "/*".clone()
+        } else if kind == 2 {
+            if css_segment(normalized.0).starts_with("behavior:") {
+                marker = "{behavior:".clone()
+            } else if css_segment(normalized.0).starts_with("-moz-binding:") {
+                marker = "{-moz-binding:".clone()
+            } else {
+                marker = "expression(".clone()
+            }
+        } else if kind == 1 {
+            if css_segment(normalized.0).contains("@import") {
+                marker = "@import".clone()
+            } else {
+                marker = "url(".clone()
+            }
+        } else if css_brace_depth(normalized.0) > 0 {
+            marker = "{".clone()
+        }
+        // An open string is part of the context too: url(" plus
+        // a long string must stay a url() position, not decay
+        // into a bare quote.
+        if normalized.1 == 2 {
+            marker.push("\"")
+        } else if normalized.1 == 3 {
+            marker.push("'")
+        }
+        let retained = st.css_tail[st.css_tail.len() - 256..st.css_tail.len()]
+        st.css_tail = "${marker}${retained}"
     }
 }
 
@@ -4754,41 +5602,249 @@ fn last_index_of(hay: str, needle: str) -> u64 {
     found
 }
 
-// CSS sub-context of an output position from the literal tail:
-// 0 ordinary declaration/selector, 1 inside url() or an @import
-// statement (a URL position), 2 inside expression() or a
-// behavior/-moz-binding declaration (a script-loading position in
-// legacy engines; no dynamic value is safe there).
-fn css_context_kind(tail: str) -> u64 {
-    let expr_at = last_index_of(tail, "expression(")
-    if expr_at < tail.len() {
-        let close_at = last_index_of(tail, ")")
-        if close_at < expr_at || close_at >= tail.len() { return 2 }
+// Normalize literal CSS the way the browser reads it before
+// classifying an output position: character references in a
+// style attribute (or foreign style text) are decoded first
+// ("url&#40;" is url(), "&lpar;" likewise; an unknown named
+// reference becomes the fail-closed \u{1} marker), then CSS
+// comments and string contents are removed (a url( inside a
+// comment or string is not a url position, and
+// "/*c*/behavior:" is a behavior declaration), CDO/CDC tokens
+// are dropped, and CSS escapes are decoded ("\75rl(" and
+// "@\69mport" are url()/@import). Whitespace outside strings
+// is dropped after escape termination is honoured. Returns
+// (normalized, end state): 0 normal, 1 inside a comment,
+// 2/3 inside a double/single-quoted string, 4 trailing escape.
+fn css_normalize(tail: str, in_attr: bool) -> (str, u64) {
+    let src = if in_attr {
+        normalize_attr_value(tail)
+    } else {
+        tail.clone()
     }
+    let buf = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    let state: u64 = 0
+    let quote: u8 = 0
+    loop {
+        if i >= src.len() { break }
+        let b = src.byte(i)
+        if state == 1 {
+            if b == 42 && i + 1 < src.len() && src.byte(i + 1) == 47 {
+                state = 0
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            continue
+        }
+        if state == 2 {
+            if b == 92 && i + 1 < src.len() {
+                i = i + 2
+            } else if b == quote {
+                buf.push_byte(quote)
+                state = 0
+                i = i + 1
+            } else if b == 10 || b == 13 {
+                state = 0
+                i = i + 1
+            } else {
+                i = i + 1
+            }
+            continue
+        }
+        if is_ws(b) {
+            i = i + 1
+            continue
+        }
+        if b == 47 && i + 1 < src.len() && src.byte(i + 1) == 42 {
+            state = 1
+            i = i + 2
+            continue
+        }
+        if src[i..src.len()].starts_with("<!--") {
+            i = i + 4
+            continue
+        }
+        if src[i..src.len()].starts_with("-->") {
+            i = i + 3
+            continue
+        }
+        if b == 34 || b == 39 {
+            quote = b
+            state = 2
+            buf.push_byte(b)
+            i = i + 1
+            continue
+        }
+        if b == 92 {
+            if i + 1 >= src.len() {
+                buf.push_byte(92)
+                i = i + 1
+                continue
+            }
+            let next = src.byte(i + 1)
+            let is_hex = (next >= 48 && next <= 57) ||
+                (next >= 97 && next <= 102) ||
+                (next >= 65 && next <= 70)
+            if is_hex {
+                let value: u64 = 0
+                let j = i + 1
+                loop {
+                    if j >= src.len() || j > i + 6 { break }
+                    let d = src.byte(j)
+                    let v: u64 = 99
+                    if d >= 48 && d <= 57 { v = (d - 48).to_u64() }
+                    else if d >= 97 && d <= 102 { v = (d - 87).to_u64() }
+                    else if d >= 65 && d <= 70 { v = (d - 55).to_u64() }
+                    if v > 15 { break }
+                    value = value * 16 + v
+                    j = j + 1
+                }
+                if j < src.len() && is_ws(src.byte(j)) { j = j + 1 }
+                if value > 0 && value < 128 {
+                    buf.push_byte(lower_byte(value.to_u8()))
+                } else {
+                    buf.push_byte(32)
+                }
+                i = j
+                continue
+            }
+            if next == 10 || next == 13 {
+                i = i + 2
+                continue
+            }
+            buf.push_byte(lower_byte(next))
+            i = i + 2
+            continue
+        }
+        buf.push_byte(lower_byte(b))
+        i = i + 1
+    }
+    let end_state: u64 = if state == 1 {
+        1
+    } else if state == 2 && quote == 34 {
+        2
+    } else if state == 2 {
+        3
+    } else if src.len() > 0 && src.byte(src.len() - 1) == 92 {
+        4
+    } else {
+        0
+    }
+    let normalized: str = bytes_to_str(buf)
+    (normalized, end_state)
+}
+
+fn css_segment(tail: str) -> str {
+    let seg_from: u64 = 0
     let seg_start = last_index_of(tail, ";")
     let brace_at = last_index_of(tail, "{")
-    let seg_from = 0
     if seg_start < tail.len() && seg_start + 1 > seg_from {
         seg_from = seg_start + 1
     }
     if brace_at < tail.len() && brace_at + 1 > seg_from {
         seg_from = brace_at + 1
     }
-    let segment = tail[seg_from..tail.len()]
+    tail[seg_from..tail.len()].clone()
+}
+
+fn css_brace_depth(tail: str) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= tail.len() { break }
+        if tail.byte(i) == 123 {
+            depth = depth + 1
+        } else if tail.byte(i) == 125 && depth > 0 {
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    depth
+}
+
+// CSS sub-context of an output position from the normalized
+// literal tail: 0 ordinary declaration value, 1 inside url()
+// or an @import statement (a URL position), 2 inside
+// expression() or a behavior/-moz-binding declaration (a
+// script-loading position in legacy engines; no dynamic value
+// is safe there), 3 selector/at-rule prelude (outside braces;
+// a plain value there is selector injection, not a value).
+// An output inside a CSS comment, after a trailing escape, or
+// after an undecodable character reference is kind 2:
+// fail closed rather than guess.
+// Is the output inside an unclosed url-bearing function? url()
+// is not the only one: image-set()/cross-fade()/image() take a
+// string-or-url argument directly, so image-set({{ x }}) is a
+// URL position even with no url( in sight, and nesting
+// (image-set(url(a) 1x, {{ x }})) keeps the outer function open
+// after the inner url() closes. Scan the normalized tail with a
+// paren stack of function names.
+fn css_in_url_function(tail: str) -> bool {
+    let stack = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= tail.len() { break }
+        let b = tail.byte(i)
+        if b == 40 {
+            let j = i
+            loop {
+                if j == 0 { break }
+                let c = tail.byte(j - 1)
+                let ident = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+                    c == 45 || c == 95
+                if !ident { break }
+                j = j - 1
+            }
+            stack.push(tail[j..i].clone())
+        } else if b == 41 {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1)
+            }
+        }
+        i = i + 1
+    }
+    for name in stack {
+        if name == "url" || name == "image-set" ||
+            name == "-webkit-image-set" || name == "cross-fade" ||
+            name == "-webkit-cross-fade" || name == "image" ||
+            name == "element" || name == "paint" {
+            return true
+        }
+    }
+    false
+}
+
+fn css_kind_normalized(tail: str, end_state: u64) -> u64 {
+    if end_state == 1 || end_state == 4 { return 2 }
+    if tail.contains("\u{1}") { return 2 }
+    let expr_at = last_index_of(tail, "expression(")
+    if expr_at < tail.len() {
+        let close_at = last_index_of(tail, ")")
+        if close_at < expr_at || close_at >= tail.len() { return 2 }
+    }
+    let segment = css_segment(tail)
     if segment.starts_with("behavior:") ||
         segment.starts_with("-moz-binding:") {
         return 2
     }
-    let url_at = last_index_of(tail, "url(")
-    if url_at < tail.len() {
-        let close_at = last_index_of(tail, ")")
-        if close_at < url_at || close_at >= tail.len() { return 1 }
-    }
-    let import_at = last_index_of(tail, "@import")
-    if import_at < tail.len() && import_at >= seg_from {
+    if css_in_url_function(tail) { return 1 }
+    if segment.starts_with("@import") ||
+        segment.contains("}@import") {
         return 1
     }
+    if css_brace_depth(tail) == 0 { return 3 }
+    // Inside braces but before any property colon in this
+    // segment, the output is at a declaration start or a
+    // nested-selector start; a plain identifier there is a
+    // property/selector name, not a value.
+    if !segment.contains(":") { return 5 }
     0
+}
+
+fn css_context_kind(tail: str, in_attr: bool) -> u64 {
+    let normalized = css_normalize(tail, in_attr)
+    css_kind_normalized(normalized.0, normalized.1)
 }
 
 // Advance a literal-sequence matcher by one byte. Overlap handling
@@ -4930,6 +5986,7 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
         let advance = true
         if (st.mode == 9 && st.raw_tag == "style") ||
             (st.mode == 0 && foreign_top_tag(st) == "style") ||
+            (st.mode == 22 && foreign_top_tag(st) == "style") ||
             ((st.mode == 7 || st.mode == 8) && st.attr == "style" &&
              !(st.mode == 7 && b == st.quote)) {
             css_tail_push(mut st, b)
@@ -5084,6 +6141,7 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.mode = 6
                 st.value_prefix = "".clone()
                 st.value_outputs = 0
+                st.value_truncated = 0
             } else if b == 47 {
                 st.mode = 3
                 st.slash = 1
@@ -5099,6 +6157,7 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.mode = 6
                 st.value_prefix = "".clone()
                 st.value_outputs = 0
+                st.value_truncated = 0
             } else if b == 47 {
                 st.mode = 3
                 st.slash = 1
@@ -5117,6 +6176,7 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.quote = b
                 st.value_prefix = "".clone()
                 st.value_outputs = 0
+                st.value_truncated = 0
                 if st.attr == "style" { st.css_tail = "".clone() }
             } else if b == 62 {
                 record_tag_attr(mut st)
@@ -5125,11 +6185,16 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.mode = 8
                 st.value_prefix = "".clone()
                 st.value_outputs = 0
+                st.value_truncated = 0
                 if st.attr == "style" {
                     st.css_tail = "".clone()
                     css_tail_push(mut st, b)
                 }
-                if st.value_prefix.len() < 64 && b < 128 { st.value_prefix.push(byte_str(b)) }
+                if st.value_prefix.len() < 256 && b < 128 {
+                    st.value_prefix.push(value_prefix_byte(b))
+                } else {
+                    st.value_truncated = 1
+                }
             }
         } else if st.mode == 7 {
             if b == st.quote {
@@ -5137,8 +6202,12 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
                 st.mode = 3
                 st.attr = "".clone()
                 st.slash = 0
-            } else if st.value_outputs == 0 && st.value_prefix.len() < 64 && b < 128 {
-                st.value_prefix.push(byte_str(b))
+            } else if st.value_outputs == 0 {
+                if st.value_prefix.len() < 256 && b < 128 {
+                    st.value_prefix.push(value_prefix_byte(b))
+                } else {
+                    st.value_truncated = 1
+                }
             }
         } else if st.mode == 8 {
             if is_ws(b) {
@@ -5149,8 +6218,12 @@ fn html_feed_single(input: HtmlState, text: str) -> HtmlState {
             } else if b == 62 {
                 record_tag_attr(mut st)
                 st = html_after_open(st)
-            } else if st.value_outputs == 0 && st.value_prefix.len() < 64 && b < 128 {
-                st.value_prefix.push(byte_str(b))
+            } else if st.value_outputs == 0 {
+                if st.value_prefix.len() < 256 && b < 128 {
+                    st.value_prefix.push(value_prefix_byte(b))
+                } else {
+                    st.value_truncated = 1
+                }
             }
         } else if st.mode == 21 {
             // Saw "</rawtag"; only whitespace, "/" or ">" make it
@@ -5241,11 +6314,47 @@ fn states_of(st: HtmlState) -> Vec<HtmlState> {
     out
 }
 
+// Dedup key for merged states. Every field and every list
+// element is length-prefixed: joining with "|" and "," let a
+// literal attribute value containing those delimiters forge the
+// key of a different state (a meta-refresh state deduped away
+// against a plain meta), so the key must be injective.
+fn state_key_field(s: str) -> str {
+    "${s.len()}:${s}"
+}
+
+fn state_key_list(xs: Vec<str>) -> str {
+    let out = "${xs.len()}".clone()
+    for x in xs {
+        out.push("|")
+        out.push(state_key_field(x))
+    }
+    out
+}
+
 fn state_key(st: HtmlState) -> str {
-    let stack_key = std.text.join(st.stack, ",")
-    let attrs_key = std.text.join(st.tag_attrs, ",")
-    let dyn_key = std.text.join(st.tag_dyn_attrs, ",")
-    "${st.mode}|${st.tag}|${st.attr}|${st.quote}|${st.value_prefix}|${st.value_outputs}|${st.raw_tag}|${st.aux}|${stack_key}|${st.sub}|${st.open_prog}|${st.aux2}|${st.slash}|${st.end_tag}|${attrs_key}|${dyn_key}|${st.meta_pending}|${st.meta_violation}|${st.css_tail}"
+    let parts = Vec.new<str>()
+    parts.push(state_key_field("${st.mode}"))
+    parts.push(state_key_field(st.tag))
+    parts.push(state_key_field(st.attr))
+    parts.push(state_key_field("${st.quote}"))
+    parts.push(state_key_field(st.value_prefix))
+    parts.push(state_key_field("${st.value_outputs}"))
+    parts.push(state_key_field("${st.value_truncated}"))
+    parts.push(state_key_field(st.raw_tag))
+    parts.push(state_key_field("${st.aux}"))
+    parts.push(state_key_list(st.stack))
+    parts.push(state_key_field("${st.sub}"))
+    parts.push(state_key_field("${st.open_prog}"))
+    parts.push(state_key_field("${st.aux2}"))
+    parts.push(state_key_field("${st.slash}"))
+    parts.push(state_key_field("${st.end_tag}"))
+    parts.push(state_key_list(st.tag_attrs))
+    parts.push(state_key_list(st.tag_dyn_attrs))
+    parts.push(state_key_field("${st.meta_pending}"))
+    parts.push(state_key_field("${st.meta_violation}"))
+    parts.push(state_key_field(st.css_tail))
+    std.text.join(parts, "|")
 }
 
 // Merge possible states after control flow. Past the cap the
@@ -5347,9 +6456,10 @@ fn html_context_one(st: HtmlState) -> (u64, str) {
         if foreign_active(st) {
             let ftag = foreign_top_tag(st)
             if ftag == "style" {
-                let kind = css_context_kind(st.css_tail)
+                let kind = css_context_kind(st.css_tail, true)
                 if kind == 2 { return (24, "svg style element expression/behavior context".clone()) }
                 if kind == 1 { return (23, "svg style element url() context".clone()) }
+                if kind == 3 || kind == 5 { return (34, "svg style element selector".clone()) }
                 return (4, "svg style element".clone())
             }
             if ftag == "script" {
@@ -5362,9 +6472,10 @@ fn html_context_one(st: HtmlState) -> (u64, str) {
     if st.mode == 9 || st.mode == 21 {
         if st.raw_tag == "script" { return (3, "script element".clone()) }
         if st.raw_tag == "style" {
-            let kind = css_context_kind(st.css_tail)
+            let kind = css_context_kind(st.css_tail, false)
             if kind == 2 { return (24, "style element expression/behavior context".clone()) }
             if kind == 1 { return (23, "style element url() context".clone()) }
+            if kind == 3 || kind == 5 { return (33, "style element selector".clone()) }
             return (4, "style element".clone())
         }
         if st.raw_tag == "title" || st.raw_tag == "textarea" {
@@ -5374,7 +6485,25 @@ fn html_context_one(st: HtmlState) -> (u64, str) {
     }
     if st.mode == 10 { return (5, "rcdata <${st.raw_tag}>".clone()) }
     if st.mode == 11 || st.mode == 25 || st.mode == 19 { return (6, "html comment".clone()) }
-    if st.mode == 22 { return (17, "cdata section".clone()) }
+    if st.mode == 22 {
+        // A CDATA section does not change what its parent element
+        // does with the text: inside a foreign <script> the CDATA
+        // content is script, inside a foreign <style> it is CSS
+        // (url() sub-context included). Only elsewhere is it a
+        // plain cdata section.
+        let ftag = foreign_top_tag(st)
+        if ftag == "script" {
+            return (3, "svg script element cdata".clone())
+        }
+        if ftag == "style" {
+            let kind = css_context_kind(st.css_tail, true)
+            if kind == 2 { return (24, "svg style element cdata expression/behavior context".clone()) }
+            if kind == 1 { return (23, "svg style element cdata url() context".clone()) }
+            if kind == 3 || kind == 5 { return (34, "svg style element cdata selector".clone()) }
+            return (4, "svg style element cdata".clone())
+        }
+        return (17, "cdata section".clone())
+    }
     if st.mode == 24 { return (18, "incomplete cdata opener".clone()) }
     if st.mode == 20 { return (19, "ambiguous html position after control flow".clone()) }
     if st.mode == 3 || st.mode == 4 || st.mode == 5 {
@@ -5397,7 +6526,7 @@ fn html_context_one(st: HtmlState) -> (u64, str) {
             return (11, "unquoted url attribute ${st.attr}".clone())
         }
         if st.attr == "style" {
-            let kind = css_context_kind(st.css_tail)
+            let kind = css_context_kind(st.css_tail, true)
             if kind == 2 { return (32, "unquoted style attribute expression/behavior context".clone()) }
             if kind == 1 { return (31, "unquoted style attribute url() context".clone()) }
             return (15, "unquoted style attribute".clone())
@@ -5421,7 +6550,7 @@ fn html_context_one(st: HtmlState) -> (u64, str) {
             return (10, "url attribute ${st.attr}".clone())
         }
         if st.attr == "style" {
-            let kind = css_context_kind(st.css_tail)
+            let kind = css_context_kind(st.css_tail, true)
             if kind == 2 { return (30, "style attribute expression/behavior context".clone()) }
             if kind == 1 { return (29, "style attribute url() context".clone()) }
             return (12, "style attribute".clone())
@@ -5442,7 +6571,7 @@ fn context_rank(code: u64) -> u64 {
     if code == 24 || code == 30 || code == 32 { return 74 }
     if code == 23 || code == 29 || code == 31 { return 73 }
     if code == 25 || code == 26 || code == 27 || code == 28 { return 72 }
-    if code == 4 || code == 12 || code == 15 { return 70 }
+    if code == 4 || code == 12 || code == 15 || code == 33 || code == 34 { return 70 }
     if code == 20 || code == 21 { return 68 }
     if code == 11 { return 65 }
     if code == 10 { return 60 }
@@ -5548,7 +6677,8 @@ fn valid_name_literal(s: str) -> bool {
 // or a protocol-relative host.
 fn proven_url_component(st: HtmlState) -> bool {
     let p = st.value_prefix.clone()
-    if p.is_empty() || st.value_outputs > 0 { return false }
+    if p.is_empty() || st.value_outputs > 0 ||
+        st.value_truncated == 1 { return false }
     // An entity in the literal prefix is decoded by the HTML
     // parser before URL parsing, so "javascript&#58;",
     // "java&#9;script:" and "&#47;&#47;host" are a scheme and a
@@ -5659,7 +6789,7 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
         if json_raw || is_numeric_code(last) { return "".clone() }
         return unsafe_context_error(position, "only |json|raw, |js|raw, or a numeric filter may output into a script element")
     }
-    if code == 4 || code == 23 || code == 24 {
+    if code == 4 || code == 23 || code == 24 || code == 33 || code == 34 {
         if is_numeric_code(last) { return "".clone() }
         if code == 24 {
             return unsafe_context_error(position, "dynamic output inside expression() or a behavior/-moz-binding declaration loads script in legacy engines; remove the declaration")
@@ -5706,7 +6836,9 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
             return unsafe_context_error(position, "|raw in a meta content attribute bypasses refresh/policy validation; use |url")
         }
         let equiv = tag_attr_value(st, "http-equiv")
-        let referrer = tag_attr_value(st, "name").trim() == "referrer"
+        let meta_name = tag_attr_value(st, "name")
+        let referrer = meta_name.trim() == "referrer" ||
+            meta_name.contains("\u{1}")
         if sensitive_http_equiv(equiv) || referrer {
             if equiv.trim() == "refresh" {
                 if last == 4 { return "".clone() }
@@ -5795,19 +6927,43 @@ fn lint_output_one(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
 
 // An output must be safe in every state control flow can leave.
 fn lint_output(expr: Expr, st: HtmlState, safe_names: Vec<str>) -> str {
+    // Every possible state is examined and a tier-A violation in
+    // any of them wins: returning the first state's tier-B error
+    // would mask a name/event position in a later branch and let
+    // the default engine render it.
+    let worst = "".clone()
     for one in states_of(st) {
-        let err = lint_output_one(expr, one, safe_names)
-        if !err.is_empty() { return err }
+        worst = prefer_lint_error(worst, lint_output_one(expr, one, safe_names))
     }
-    "".clone()
+    worst
 }
 
 // Include/block/macro-result producers may only emit into text.
 fn lint_producer(kind: str, st: HtmlState) -> str {
+    let worst = "".clone()
     for one in states_of(st) {
         let classified = html_context_one(one)
         if classified.0 != 0 {
-            return unsafe_context_error(classified.1, "${kind} output is safe markup for html text only and cannot be placed here")
+            worst = prefer_lint_error(worst,
+                unsafe_context_error(classified.1, "${kind} output is safe markup for html text only and cannot be placed here"))
+        }
+    }
+    worst
+}
+
+// A fragment body (macro, capture, call/filter block, block
+// override, whole included template) is linted from a fresh text
+// state, so a body that ends inside a script/style/attribute/
+// handler context would silently re-annotate the caller's next
+// output as text while it actually lands in that context. Such a
+// fragment is tier-A fail-closed in every mode except explicit
+// LintMode.Off: composition must open and close its own contexts.
+fn fragment_open_error(end_state: HtmlState) -> str {
+    for one in states_of(end_state) {
+        let classified = html_context_one(one)
+        if classified.0 != 0 {
+            return unsafe_context_error("fragment leaves html context open",
+                "fragment ends inside ${classified.1}; close the context inside the fragment so following output is not re-annotated as text")
         }
     }
     "".clone()
@@ -5935,6 +7091,383 @@ fn take_meta_violation(input: HtmlState) -> (HtmlState, bool) {
     (merge_states(updated), found)
 }
 
+// Decode a literal fragment the way its consumer does before
+// URL parsing: the HTML parser decodes character references in
+// an attribute value (named &Tab;/&sol;/&colon;, numeric with
+// or without the semicolon), and the URL parser then strips
+// tab/LF/CR anywhere, so "{{ x }}&Tab;:alert(1)" and
+// "&#47;{{ x }}" assemble exactly like the literal forms.
+fn strip_tab_newline(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b != 9 && b != 10 && b != 13 { buf.push_byte(b) }
+        i = i + 1
+    }
+    bytes_to_str(buf)
+}
+
+fn assembly_decoded(raw: str) -> str {
+    strip_tab_newline(normalize_attr_value(raw))
+}
+
+// Decode CSS escapes in a literal suffix fragment: inside
+// url() the CSS parser reads "\:" and "\2f " as the colon and
+// slash they escape, so they assemble a scheme/authority the
+// same way the literal characters do. Other whitespace is
+// kept: it terminates an unquoted url token or is part of a
+// quoted string, so it must not be folded away here.
+fn css_escape_decode(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92 && i + 1 < s.len() {
+            let next = s.byte(i + 1)
+            let is_hex = (next >= 48 && next <= 57) ||
+                (next >= 97 && next <= 102) ||
+                (next >= 65 && next <= 70)
+            if is_hex {
+                let value: u64 = 0
+                let j = i + 1
+                loop {
+                    if j >= s.len() || j > i + 6 { break }
+                    let d = s.byte(j)
+                    let v: u64 = 99
+                    if d >= 48 && d <= 57 { v = (d - 48).to_u64() }
+                    else if d >= 97 && d <= 102 { v = (d - 87).to_u64() }
+                    else if d >= 65 && d <= 70 { v = (d - 55).to_u64() }
+                    if v > 15 { break }
+                    value = value * 16 + v
+                    j = j + 1
+                }
+                if j < s.len() && is_ws(s.byte(j)) { j = j + 1 }
+                if value > 0 && value < 128 {
+                    buf.push_byte(lower_byte(value.to_u8()))
+                } else {
+                    buf.push_byte(32)
+                }
+                i = j
+                continue
+            }
+            if next == 10 || next == 13 {
+                i = i + 2
+                continue
+            }
+            buf.push_byte(lower_byte(next))
+            i = i + 2
+            continue
+        }
+        buf.push_byte(b)
+        i = i + 1
+    }
+    bytes_to_str(buf)
+}
+
+// Probe form of a literal CSS tail for quoted url()/@import
+// slash prefixes. css_normalize drops string contents, so
+// url("/{{ x }}") normalizes to url(" and the slash that
+// assembles //host with the value is invisible there; this
+// form decodes character references (style attribute only),
+// CSS escapes, comments, and whitespace instead, keeping the
+// quoted slash.
+fn css_tail_probe(tail: str, in_attr: bool) -> str {
+    let decoded = if in_attr {
+        assembly_decoded(tail)
+    } else {
+        strip_tab_newline(case_map(tail, false))
+    }
+    let unescaped = css_escape_decode(decoded)
+    let buf = std.bytes.Bytes.with_capacity(unescaped.len())
+    let i: u64 = 0
+    loop {
+        if i >= unescaped.len() { break }
+        let b = unescaped.byte(i)
+        if b == 47 && i + 1 < unescaped.len() && unescaped.byte(i + 1) == 42 {
+            i = i + 2
+            loop {
+                if i + 1 >= unescaped.len() { i = unescaped.len(); break }
+                if unescaped.byte(i) == 42 && unescaped.byte(i + 1) == 47 {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
+        if !is_ws(b) { buf.push_byte(b) }
+        i = i + 1
+    }
+    bytes_to_str(buf)
+}
+
+// Is this literal attribute-value prefix, as the URL parser
+// reads it, a lone slash/backslash? Leading C0/space is
+// stripped by the URL parser and character references are
+// decoded first, so " /", "\t/", "/\t", "&#47;" and "&sol;"
+// all leave the dynamic value one leading slash away from a
+// protocol-relative authority.
+fn assembly_prefix_is_slash(prefix: str) -> bool {
+    let decoded = assembly_decoded(prefix)
+    let i: u64 = 0
+    loop {
+        if i < decoded.len() && decoded.byte(i) <= 32 {
+            i = i + 1
+        } else { break }
+    }
+    let rest = decoded[i..decoded.len()]
+    rest == "/" || rest == "\\"
+}
+
+// The same check for a meta content prefix, through the
+// refresh grammar: delay, ";" or "," separator, optional
+// url=, and an optional quote around the target are all
+// skipped by the refresh parser before the target, so
+// "0;url='/", "0;url= /" and "0;url=&#47;" are slash prefixes
+// even though none of them ends in "=/".
+fn assembly_meta_prefix_is_slash(prefix: str) -> bool {
+    let decoded = assembly_decoded(prefix)
+    let i: u64 = 0
+    loop {
+        if i < decoded.len() && decoded.byte(i) <= 32 {
+            i = i + 1
+        } else { break }
+    }
+    loop {
+        if i < decoded.len() {
+            let b = decoded.byte(i)
+            if (b >= 48 && b <= 57) || b == 46 { i = i + 1 } else { break }
+        } else { break }
+    }
+    loop {
+        if i < decoded.len() && decoded.byte(i) <= 32 {
+            i = i + 1
+        } else { break }
+    }
+    if i < decoded.len() && (decoded.byte(i) == 59 || decoded.byte(i) == 44) {
+        i = i + 1
+    }
+    loop {
+        if i < decoded.len() && decoded.byte(i) <= 32 {
+            i = i + 1
+        } else { break }
+    }
+    if i + 2 < decoded.len() && decoded[i..i + 3] == "url" {
+        let j = i + 3
+        loop {
+            if j < decoded.len() && decoded.byte(j) <= 32 {
+                j = j + 1
+            } else { break }
+        }
+        if j < decoded.len() && decoded.byte(j) == 61 {
+            i = j + 1
+            loop {
+                if i < decoded.len() && decoded.byte(i) <= 32 {
+                    i = i + 1
+                } else { break }
+            }
+        }
+    }
+    if i < decoded.len() && (decoded.byte(i) == 34 || decoded.byte(i) == 39) {
+        i = i + 1
+    }
+    let rest = decoded[i..decoded.len()]
+    rest == "/" || rest == "\\"
+}
+
+// Literal suffix after a url-position output, up to the end of
+// the attribute value / url() it sits in: (nonempty,
+// colon-assembling, slash-first), decoded as the consumer
+// reads it (see assembly_decoded / css_escape_decode).
+fn url_suffix_flags(text: str, base: u64) -> (bool, bool, bool) {
+    let end: u64 = 0
+    loop {
+        if end >= text.len() { break }
+        let b = text.byte(end)
+        let terminator = if base == 23 || base == 29 || base == 31 {
+            // CSS url()/@import: the closing paren or quote ends
+            // the value; anything before it is a suffix fragment.
+            b == 41 || b == 34 || b == 39
+        } else if base == 10 || base == 20 {
+            b == 34 || b == 39
+        } else {
+            is_ws(b) || b == 62
+        }
+        if terminator { break }
+        end = end + 1
+    }
+    if end == 0 { return (false, false, false) }
+    let suffix = text[0..end]
+    // Decode the fragment as its consumer does: character
+    // references in an attribute (url/meta/style attribute),
+    // CSS escapes inside url(), and tab/LF/CR stripping by
+    // the URL parser. A style element is rawtext, so no
+    // character references are decoded there.
+    let decoded = if base == 23 {
+        css_escape_decode(strip_tab_newline(case_map(suffix.clone(), false)))
+    } else if base == 29 || base == 31 {
+        css_escape_decode(assembly_decoded(suffix.clone()))
+    } else {
+        assembly_decoded(suffix.clone())
+    }
+    if decoded.is_empty() { return (true, false, false) }
+    let slash = decoded.byte(0) == 47 || decoded.byte(0) == 92
+    // A colon after a run of scheme characters completes a
+    // scheme the dynamic value started ("{{ x }}t:alert(1)"
+    // with x="javascrip"), not only a colon in first place.
+    let i: u64 = 0
+    loop {
+        if i >= decoded.len() { break }
+        let b = decoded.byte(i)
+        if is_alpha_byte(b) || (b >= 48 && b <= 57) ||
+            b == 43 || b == 45 || b == 46 {
+            i = i + 1
+        } else { break }
+    }
+    let colon = i < decoded.len() && decoded.byte(i) == 58
+    (true, colon, slash)
+}
+
+// Assembly analysis for one output/producer in a url, meta
+// content, or css url() position: (active, slash risk,
+// whole-value filter, colon-suffix-only whole check, prefix
+// violation). A whole-url filter (|url, |cssurl) is only valid
+// as the entire value: a literal prefix, another output, or a
+// literal suffix can assemble javascript:/data://host from
+// fragments that each validated alone. |slugify is a component
+// filter, so only a colon suffix (or unproven position) matters.
+fn url_pending_info(base: u64, last: u64, st: HtmlState) -> (bool, u64, bool, bool, str) {
+    if base != 10 && base != 11 && base != 20 && base != 21 &&
+        base != 23 && base != 29 && base != 31 {
+        return (false, 0, false, false, "".clone())
+    }
+    let slash_risk: u64 = 0
+    let whole = false
+    let colon_only = false
+    let prefix_error = "".clone()
+    let position = html_context(st).1
+    for one in states_of(st) {
+        if html_context_one(one).0 != base { continue }
+        let prefix = one.value_prefix.clone()
+        let lower_prefix = case_map(prefix.clone(), false)
+        if base == 10 || base == 11 {
+            if assembly_prefix_is_slash(prefix.clone()) { slash_risk = 2 }
+            if one.value_outputs > 0 && prefix.is_empty() { slash_risk = 2 }
+            if last == 4 {
+                whole = true
+                if !prefix.is_empty() || one.value_outputs > 0 {
+                    prefix_error = unsafe_context_error(position,
+                        "whole-url filter must be the entire attribute value; a literal prefix or another output can assemble a scheme or authority the filter never validated")
+                }
+            }
+            if last == 12 && !proven_url_component(one) {
+                whole = true
+                colon_only = true
+            }
+        } else if base == 20 || base == 21 {
+            if assembly_meta_prefix_is_slash(prefix.clone()) { slash_risk = 2 }
+            if one.value_outputs > 0 && prefix.is_empty() { slash_risk = 2 }
+            if last == 4 {
+                whole = true
+                let trimmed = lower_prefix.trim()
+                let allowed_prefix = trimmed.is_empty() ||
+                    trimmed.ends_with("url=") || trimmed.ends_with("url='") ||
+                    trimmed.ends_with("url=\"") || trimmed.ends_with(";")
+                if !allowed_prefix || one.value_outputs > 0 {
+                    prefix_error = unsafe_context_error(position,
+                        "whole-url filter must be the entire meta refresh target; a literal prefix or another output can assemble a scheme or authority the filter never validated")
+                }
+            }
+            if last == 12 {
+                whole = true
+                colon_only = true
+            }
+        } else {
+            let tail = css_normalize(one.css_tail, true).0
+            let probe_tail = css_tail_probe(one.css_tail.clone(), base != 23)
+            // Quoted forms assemble the same authority:
+            // url("/{{ x }}") and @import "/{{ x }}" are one
+            // leading slash away from //host, like url(/{{ x }}).
+            if tail.ends_with("url(/") || tail.ends_with("url(\\") ||
+                tail.ends_with("url(\"/") || tail.ends_with("url('/") ||
+                tail.ends_with("url(\"\\") || tail.ends_with("url('\\") ||
+                tail.ends_with("@import/") || tail.ends_with("@import\\") ||
+                tail.ends_with("@import\"/") || tail.ends_with("@import'/") ||
+                tail.ends_with("@import\"\\") || tail.ends_with("@import'\\") ||
+                probe_tail.ends_with("url(\"/") || probe_tail.ends_with("url('/") ||
+                probe_tail.ends_with("url(\"\\") || probe_tail.ends_with("url('\\") ||
+                probe_tail.ends_with("@import\"/") || probe_tail.ends_with("@import'/") ||
+                probe_tail.ends_with("@import\"\\") || probe_tail.ends_with("@import'\\") {
+                slash_risk = 2
+            }
+            if last == 10 {
+                whole = true
+                let segment = "".clone()
+                let url_at = last_index_of(tail, "url(")
+                if url_at < tail.len() {
+                    segment = tail[url_at + 4..tail.len()].clone()
+                } else {
+                    let import_at = last_index_of(tail, "@import")
+                    if import_at < tail.len() {
+                        segment = tail[import_at + 7..tail.len()].clone()
+                    }
+                }
+                if !segment.is_empty() && segment != "\"" && segment != "'" {
+                    prefix_error = unsafe_context_error(position,
+                        "whole-url filter must be the entire css url() value; a literal prefix can assemble a scheme or authority the filter never validated")
+                }
+            }
+            if last == 12 || last == 4 {
+                whole = true
+                colon_only = true
+            }
+        }
+    }
+    (true, slash_risk, whole, colon_only, prefix_error)
+}
+
+fn set_node_ctx(node: Node, code: u64) -> Node {
+    match node {
+        .Output(expr, _) => .Output(expr.clone(), code),
+        .Include(exprs, ignore_missing, with_context, _) =>
+            .Include(exprs.clone(), ignore_missing, with_context, code),
+        .Block(name, body, required, _) =>
+            .Block(name.clone(), body.clone(), required, code),
+        .CallBlock(expr, caller_params, body, _) =>
+            .CallBlock(expr.clone(), caller_params.clone(), body.clone(), code),
+        .FilterBlock(filters, body, _) =>
+            .FilterBlock(filters.clone(), body.clone(), code),
+        _ => node.clone(),
+    }
+}
+
+// Resolve a pending url-position fragment once its literal
+// suffix (or the lack of a provable one) is known: annotate the
+// assembly risk for the writer and record the strict violation
+// for a whole-url filter that is not the entire value.
+fn resolve_url_pending(mut out: Vec<Node>, index: u64, base: u64, slash_risk: u64, whole: bool, colon_only: bool, position: str, nonempty: bool, colon: bool, slash: bool, unknown: bool, current: str) -> str {
+    let risk = slash_risk
+    if colon || unknown {
+        risk = if risk == 2 { 3 } else { 1 }
+    }
+    if slash || unknown {
+        risk = if risk == 1 { 3 } else { 2 }
+    }
+    let err = current.clone()
+    if whole && ((colon_only && (colon || unknown)) ||
+        (!colon_only && (nonempty || unknown))) {
+        err = prefer_lint_error(err, unsafe_context_error(position,
+            "whole-url filter must be the entire attribute value; a literal suffix or following output can assemble a scheme or authority the filter never validated"))
+    }
+    if risk > 0 && index < out.len() {
+        out[index] = set_node_ctx(out[index].clone(), assembly_ctx_code(base, risk))
+    }
+    err
+}
+
 fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget: LintBudget) -> (Vec<Node>, HtmlState, Vec<str>, str) {
     if budget.remaining < nodes.len() + 1 {
         budget.remaining = 0
@@ -5946,7 +7479,29 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
     let state = st.clone()
     let names = safe_names.clone()
     let first_error = "".clone()
+    // Pending url-position fragment awaiting its literal suffix
+    // (see url_pending_info / resolve_url_pending).
+    let pending_active = false
+    let pending_index: u64 = 0
+    let pending_base: u64 = 0
+    let pending_slash_risk: u64 = 0
+    let pending_whole = false
+    let pending_colon_only = false
+    let pending_position = "".clone()
     for node in nodes {
+        if pending_active {
+            let flags = if node is .Text(text) {
+                url_suffix_flags(text, pending_base)
+            } else {
+                (true, false, false)
+            }
+            let unknown_suffix = !(node is .Text(_))
+            first_error = resolve_url_pending(mut out, pending_index,
+                pending_base, pending_slash_risk, pending_whole,
+                pending_colon_only, pending_position, flags.0, flags.1,
+                flags.2, unknown_suffix, first_error)
+            pending_active = false
+        }
         match node {
             .Text(text) => {
                 state = html_feed(state, text)
@@ -5956,9 +7511,25 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                 let classified = html_context(state)
                 let err = lint_output(expr, state, names)
                 first_error = prefer_lint_error(first_error, err)
+                let last_filter = last_code(expr_filter_codes(expr))
+                let info: (bool, u64, bool, bool, str) = if last_filter == 1 || expr is .Lit(_) {
+                    (false, 0, false, false, "".clone())
+                } else {
+                    url_pending_info(classified.0, last_filter, state)
+                }
+                first_error = prefer_lint_error(first_error, info.4)
                 state = apply_meta_pending(expr, state)
                 state = html_after_output(state)
                 out.push(.Output(expr.clone(), classified.0))
+                if info.0 {
+                    pending_active = true
+                    pending_index = out.len() - 1
+                    pending_base = classified.0
+                    pending_slash_risk = info.1
+                    pending_whole = info.2
+                    pending_colon_only = info.3
+                    pending_position = classified.1.clone()
+                }
             },
             .If(branches) => {
                 // Every branch starts from the same state; the
@@ -6007,7 +7578,7 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                 let walked2_state = walked.1.clone()
                 if state_key(walked.1) != state_key(state) || !walked.1.alts.is_empty() || !state.alts.is_empty() {
                     let again = lint_nodes(body, iter_state, inner_names, mut budget)
-                    if first_error.is_empty() { first_error = again.3.clone() }
+                    first_error = prefer_lint_error(first_error, again.3)
                     walked2_nodes = again.0.clone()
                     walked2_state = again.1.clone()
                 }
@@ -6025,12 +7596,26 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                 names = union_names(names, walked_else.2)
                 out.push(.For(vars.clone(), list_expr.clone(), walked2_nodes.clone(), walked_else.0))
             },
-            .Include(exprs, ignore_missing, with_context) => {
+            .Include(exprs, ignore_missing, with_context, _) => {
+                let classified = html_context(state)
                 let err = lint_producer("include", state)
                 first_error = prefer_lint_error(first_error, err)
-                out.push(.Include(exprs.clone(), ignore_missing, with_context))
+                let info = url_pending_info(classified.0, 0, state)
+                out.push(.Include(exprs.clone(), ignore_missing, with_context, classified.0))
+                if info.0 {
+                    pending_active = true
+                    pending_index = out.len() - 1
+                    pending_base = classified.0
+                    pending_slash_risk = info.1
+                    pending_whole = info.2
+                    pending_colon_only = info.3
+                    pending_position = classified.1.clone()
+                }
             },
-            .Block(name, body, required) => {
+            .Block(name, body, required, _) => {
+                let classified = html_context(state)
+                let slot_ctx = classified.0
+                let info = url_pending_info(slot_ctx, 0, state)
                 let err = lint_producer("block", state)
                 first_error = prefer_lint_error(first_error, err)
                 let walked = lint_nodes(body, state, names, mut budget)
@@ -6046,7 +7631,16 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                 ends.push(walked.1.clone())
                 state = merge_states(ends)
                 names = union_names(names, walked.2)
-                out.push(.Block(name.clone(), walked.0, required))
+                out.push(.Block(name.clone(), walked.0, required, slot_ctx))
+                if info.0 {
+                    pending_active = true
+                    pending_index = out.len() - 1
+                    pending_base = slot_ctx
+                    pending_slash_risk = info.1
+                    pending_whole = info.2
+                    pending_colon_only = info.3
+                    pending_position = classified.1.clone()
+                }
             },
             .Set(name, expr) => {
                 if expr_produces_safe(expr, names) {
@@ -6059,6 +7653,7 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             .SetBlock(name, filters, body) => {
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
                 first_error = prefer_lint_error(first_error, walked.3)
+                first_error = prefer_lint_error(first_error, fragment_open_error(walked.1))
                 let codes = Vec.new<u64>()
                 for f in filters { codes.push(filter_code(f)) }
                 let plain_final = !codes.is_empty() &&
@@ -6076,6 +7671,7 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             .MacroDef(name, params, body) => {
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
                 first_error = prefer_lint_error(first_error, walked.3)
+                first_error = prefer_lint_error(first_error, fragment_open_error(walked.1))
                 out.push(.MacroDef(name.clone(), params.clone(), walked.0))
             },
             .FromImport(tpl, imports, with_context) => {
@@ -6084,12 +7680,25 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
             .ImportNs(tpl, alias, with_context) => {
                 out.push(.ImportNs(tpl.clone(), alias.clone(), with_context))
             },
-            .CallBlock(expr, caller_params, body) => {
+            .CallBlock(expr, caller_params, body, _) => {
+                let classified = html_context(state)
+                let slot_ctx = classified.0
+                let info = url_pending_info(slot_ctx, 0, state)
                 let err = lint_producer("call block", state)
                 first_error = prefer_lint_error(first_error, err)
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
                 first_error = prefer_lint_error(first_error, walked.3)
-                out.push(.CallBlock(expr.clone(), caller_params.clone(), walked.0))
+                first_error = prefer_lint_error(first_error, fragment_open_error(walked.1))
+                out.push(.CallBlock(expr.clone(), caller_params.clone(), walked.0, slot_ctx))
+                if info.0 {
+                    pending_active = true
+                    pending_index = out.len() - 1
+                    pending_base = slot_ctx
+                    pending_slash_risk = info.1
+                    pending_whole = info.2
+                    pending_colon_only = info.3
+                    pending_position = classified.1.clone()
+                }
             },
             .With(assignments, body) => {
                 let inner_names = names.clone()
@@ -6105,12 +7714,28 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                 state = walked.1
                 out.push(.With(assignments.clone(), walked.0))
             },
-            .FilterBlock(filters, body) => {
+            .FilterBlock(filters, body, _) => {
+                let classified = html_context(state)
+                let slot_ctx = classified.0
+                let filter_codes = Vec.new<u64>()
+                for f in filters { filter_codes.push(filter_code(f)) }
+                let info = url_pending_info(slot_ctx, last_code(filter_codes), state)
+                first_error = prefer_lint_error(first_error, info.4)
                 let err = lint_producer("filter block", state)
                 first_error = prefer_lint_error(first_error, err)
                 let walked = lint_nodes(body, html_fresh(), Vec.new<str>(), mut budget)
                 first_error = prefer_lint_error(first_error, walked.3)
-                out.push(.FilterBlock(filters.clone(), walked.0))
+                first_error = prefer_lint_error(first_error, fragment_open_error(walked.1))
+                out.push(.FilterBlock(filters.clone(), walked.0, slot_ctx))
+                if info.0 {
+                    pending_active = true
+                    pending_index = out.len() - 1
+                    pending_base = slot_ctx
+                    pending_slash_risk = info.1
+                    pending_whole = info.2
+                    pending_colon_only = info.3
+                    pending_position = classified.1.clone()
+                }
             },
         }
         let drained = take_meta_violation(state)
@@ -6120,6 +7745,12 @@ fn lint_nodes(nodes: Vec<Node>, st: HtmlState, safe_names: Vec<str>, mut budget:
                 unsafe_context_error("meta content attribute",
                     "meta refresh/policy content is a url/policy position: use |url for a refresh target, or a component filter after a literal path/query prefix"))
         }
+    }
+    if pending_active {
+        first_error = resolve_url_pending(mut out, pending_index,
+            pending_base, pending_slash_risk, pending_whole,
+            pending_colon_only, pending_position, true, false, false,
+            true, first_error)
     }
     (out.clone(), state.clone(), names.clone(), first_error.clone())
 }
@@ -6166,13 +7797,16 @@ fn parse_compiled(src: str) -> Compiled {
                     let lint_budget = LintBudget { remaining: 20000 + src.len() }
                     let walked = lint_nodes(raw_nodes, html_fresh(), Vec.new<str>(), mut lint_budget)
                     let nodes = walked.0
-                    lint_error = walked.3
+                    lint_error = prefer_lint_error(walked.3, fragment_open_error(walked.1))
                     let found = collect_macros(nodes)
                     found.for_each({ k, v => macros.insert(k.clone(), v.clone()) })
                     for spec in collect_imports(nodes) { imports.push(spec.clone()) }
                     for node in nodes {
                         match node {
-                            .Block(block_name, body, _) => {
+                            .Block(block_name, body, _, _) => {
+                                let override_budget = LintBudget { remaining: 20000 + src.len() }
+                                let override_walk = lint_nodes(body, html_fresh(), Vec.new<str>(), mut override_budget)
+                                lint_error = prefer_lint_error(lint_error, fragment_open_error(override_walk.1))
                                 if blocks.contains(block_name) {
                                     err = "duplicate block name: ${block_name}"
                                 } else {
@@ -6213,6 +7847,7 @@ fn parse_compiled(src: str) -> Compiled {
             let lint_budget = LintBudget { remaining: 20000 + src.len() }
             let walked = lint_nodes(raw_nodes, html_fresh(), Vec.new<str>(), mut lint_budget)
             let nodes = walked.0
+            let end_lint_error = prefer_lint_error(walked.3, fragment_open_error(walked.1))
             Compiled {
                 parent_expr: .Lit(.Null),
                 has_parent: false,
@@ -6222,7 +7857,7 @@ fn parse_compiled(src: str) -> Compiled {
                 top_nodes: Vec.new<Node>(),
                 nodes: nodes,
                 error: "".clone(),
-                lint_error: walked.3,
+                lint_error: end_lint_error,
                 source_len: src.len(),
                 child_stray: false,
             }
@@ -6424,7 +8059,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
             let body_nodes = parse_nodes_depth(bb.0, depth + 1)
             if body_nodes is .Err(msg) { return .Err(msg.clone()) }
-            nodes.push(.CallBlock(expr, caller_params, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+            nodes.push(.CallBlock(expr, caller_params, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }, 0))
             pos = bb.1
             trim_next_left = bb.2
             continue
@@ -6505,7 +8140,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             let body_nodes = parse_nodes_depth(bb.0, depth + 1)
             if body_nodes is .Err(msg) { return .Err(msg.clone()) }
             nodes.push(.FilterBlock(match filters { .Ok(v) => v, .Err(_) => Vec.new<Filter>() },
-                match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }))
+                match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }, 0))
             pos = bb.1
             trim_next_left = bb.2
             continue
@@ -6546,7 +8181,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
                 .Ok(v) => exprs.push(v.clone()),
                 .Err(_) => {},
             }
-            nodes.push(.Include(exprs, ignore_missing, with_context))
+            nodes.push(.Include(exprs, ignore_missing, with_context, 0))
             pos = after
             continue
         }
@@ -6568,7 +8203,7 @@ fn parse_nodes_depth(src: str, depth: u64) -> Result<Vec<Node>, str> {
             let bb = match body { .Ok(v) => v, .Err(_) => ("".clone(), after, false) }
             let body_nodes = parse_nodes_depth(bb.0, depth + 1)
             if body_nodes is .Err(msg) { return .Err(msg.clone()) }
-            nodes.push(.Block(block_name, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }, required))
+            nodes.push(.Block(block_name, match body_nodes { .Ok(v) => v, .Err(_) => Vec.new<Node>() }, required, 0))
             pos = bb.1
             trim_next_left = bb.2
             continue
@@ -6924,6 +8559,29 @@ fn template_macros(e: Engine, name: str, depth: u64) -> Map<str, MacroDefn> {
     out
 }
 
+// Lint error recorded on an import source or any literal-parent
+// ancestor it inherits macros from, tier-A preferred. Importing a
+// macro must not launder a violation that defining the same macro
+// in the calling template would have rejected.
+fn import_lint_error(e: Engine, name: str, depth: u64) -> str {
+    if depth > 16 { return "".clone() }
+    let tpl = match e.compiled.get_view(name) {
+        .Some(t) => t,
+        .None => return "".clone(),
+    }
+    let worst = tpl.lint_error.clone()
+    if tpl.has_parent {
+        let parent_name = match tpl.parent_expr {
+            .Lit(v) => display(v),
+            _ => "".clone(),
+        }
+        if !parent_name.is_empty() && parent_name != name && template_allowed(e, parent_name) {
+            worst = prefer_lint_error(worst, import_lint_error(e, parent_name, depth + 1))
+        }
+    }
+    worst
+}
+
 fn register_import(e: Engine, mut env: Env, spec: ImportSpec) -> Result<u64, str> {
     if !valid_template_name(spec.tpl) {
         return .Err("invalid template name: ${spec.tpl}")
@@ -6936,6 +8594,8 @@ fn register_import(e: Engine, mut env: Env, spec: ImportSpec) -> Result<u64, str
         .None => return .Err("import template not found: ${spec.tpl}"),
     }
     if !tpl.error.is_empty() { return .Err(tpl.error.clone()) }
+    let source_lint = import_lint_error(e, spec.tpl, 0)
+    if lint_enforced(e, source_lint) { return .Err(source_lint) }
     let all_macros = template_macros(e, spec.tpl, 0)
     if spec.is_namespace {
         let registered: u64 = 0
@@ -7131,7 +8791,7 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                     let _ = try env.locals.pop()
                 }
                 if r is .Err(msg) { return .Err(msg.clone()) }
-                let captured: Value = .Safe(buf.to_str() ?? "".clone())
+                let captured: Value = .Safe(bytes_to_str(buf))
                 let v = captured
                 for f in filters {
                     let fr = apply_filter(e, ctx, mut stack, mut env, v, f)
@@ -7155,7 +8815,7 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                 let r = register_import(e, mut env, spec)
                 if r is .Err(msg) { return .Err(msg.clone()) }
             },
-            .CallBlock(expr, caller_params, body) => {
+            .CallBlock(expr, caller_params, body, slot_ctx) => {
                 let caller = macro_defn(Vec.new<(str, Expr, bool)>(), body)
                 caller.is_caller = true
                 caller.caller_params = caller_params.clone()
@@ -7190,7 +8850,7 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                 }
                 if v is .Err(msg) { return .Err(msg.clone()) }
                 let call_value = match v { .Ok(x) => x, .Err(_) => Value.Null }
-                write_value(mut out, call_value, is_safe(call_value))
+                write_contextual(mut out, call_value, is_safe(call_value), slot_ctx, 0)
             },
             .With(assignments, body) => {
                 let base = env.locals.len()
@@ -7216,7 +8876,7 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                 }
                 if r is .Err(msg) { return .Err(msg.clone()) }
             },
-            .FilterBlock(filters, body) => {
+            .FilterBlock(filters, body, slot_ctx) => {
                 let buf = std.bytes.Bytes.with_capacity(256)
                 let saved_locals = env.locals.clone()
                 let saved_macros = env.macros.clone()
@@ -7224,13 +8884,13 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                 env.locals = saved_locals
                 env.macros = saved_macros
                 if r is .Err(msg) { return .Err(msg.clone()) }
-                let v: Value = .Safe(buf.to_str() ?? "".clone())
+                let v: Value = .Safe(bytes_to_str(buf))
                 for f in filters {
                     let fr = apply_filter(e, ctx, mut stack, mut env, v, f)
                     if fr is .Err(msg) { return .Err(msg.clone()) }
                     v = match fr { .Ok(pair) => pair.0, .Err(_) => Value.Null }
                 }
-                write_value(mut out, v, is_safe(v))
+                write_contextual(mut out, v, is_safe(v), slot_ctx, filters_explicit(filters))
             },
             .If(branches) => {
                 let branch_index: u64 = 0
@@ -7359,7 +9019,7 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                     stack.truncate(items_index)
                 }
             },
-            .Include(exprs, ignore_missing, with_context) => {
+            .Include(exprs, ignore_missing, with_context, slot_ctx) => {
                 let rendered = false
                 let last_name = "".clone()
                 let name_index: u64 = 0
@@ -7402,9 +9062,23 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                         env.context_hidden = true
                     }
                     env.depth = env.depth + 1
+                    // A producer in a non-text slot renders to a
+                    // buffer first; the writer then floors the
+                    // whole fragment for that slot (JSON literal
+                    // in script, safe_url in href, escaped in
+                    // srcdoc/comment/RCDATA) instead of emitting
+                    // markup raw where data would be encoded.
+                    let slot_buf = std.bytes.Bytes.with_capacity(256)
                     let r: Result<(), str> = match inc {
-                        .Some(tpl) => render_compiled(e, ctx, mut stack, tpl, mut env, mut out),
+                        .Some(tpl) => if slot_ctx == 0 {
+                            render_compiled(e, ctx, mut stack, tpl, mut env, mut out)
+                        } else {
+                            render_compiled(e, ctx, mut stack, tpl, mut env, mut slot_buf)
+                        },
                         .None => .Ok(()),
+                    }
+                    if slot_ctx != 0 && !(r is .Err(_)) {
+                        write_contextual(mut out, .Text(bytes_to_str(slot_buf)), false, slot_ctx, 0)
                     }
                     env.depth = env.depth - 1
                     env.macros = saved_macros
@@ -7425,7 +9099,7 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                     return .Err("include not found: ${last_name}")
                 }
             },
-            .Block(name, body, required) => {
+            .Block(name, body, required, slot_ctx) => {
                 // Most-derived override wins; super() walks the rest
                 // of the chain and finally this default body.
                 let content = body.clone()
@@ -7451,7 +9125,15 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                 let base = env.locals.len()
                 env.protected = Vec.new<str>()
                 env.supers.push(BlockFrame { name: name.clone(), default_body: body.clone(), next_index: frame_next, has_super: has_super })
-                let r = render_nodes(e, ctx, mut stack, content, mut env, mut out)
+                let slot_buf = std.bytes.Bytes.with_capacity(256)
+                let r = if slot_ctx == 0 {
+                    render_nodes(e, ctx, mut stack, content, mut env, mut out)
+                } else {
+                    render_nodes(e, ctx, mut stack, content, mut env, mut slot_buf)
+                }
+                if slot_ctx != 0 && !(r is .Err(_)) {
+                    write_contextual(mut out, .Text(bytes_to_str(slot_buf)), false, slot_ctx, 0)
+                }
                 env.supers.truncate(env.supers.len() - 1)
                 env.macros = saved_macros
                 env.protected = saved_protected
