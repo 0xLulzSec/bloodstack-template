@@ -328,7 +328,7 @@ registered-template count are budgeted and reported as errors.
 
 | Filter | Example | Result |
 |---|---|---|
-| `upper` / `lower` / `capitalize` / `title` | `{{ name \| upper }}` | `ANA` |
+| `upper` / `lower` / `capitalize` / `title` | `{{ name \| upper }}`, `{{ city \| upper("tr") }}` | `ANA`, locale-aware |
 | `trim` | `{{ "  x  " \| trim }}` | `x` |
 | `length` (aliases `len`, `count`) | `{{ items \| length }}` | `3` |
 | `default("none")` (alias `d`) | `{{ nickname \| default("none") }}` | `none` |
@@ -344,6 +344,7 @@ registered-template count are budgeted and reported as errors.
 | `replace("a", "o")` | `{{ name \| replace("A", "o") }}` | `ona` |
 | `first` / `last` / `reverse` | `{{ items \| first }}` | first item |
 | `date("%Y-%m-%d")` | `{{ ts \| date("%Y-%m-%d %H:%M:%S") }}` | UTC, unix seconds |
+| `dateparse("%Y-%m-%d")` | `{{ "2024-02-29" \| dateparse }}` | unix seconds, strict |
 | `raw` / `safe`, `escape` / `e` | | |
 | `abs`, `int`, `float`, `string`, `list` | `{{ "-5" \| int + 1 }}` | `-4` |
 | `sort`, `unique`, `sum`, `min`, `max` | `{{ xs \| sort \| join("-") }}` | sorted list |
@@ -357,7 +358,10 @@ counts are validated when the template compiles (an argument a
 filter does not take is an error), and argument types are checked
 at render: for example `truncate` needs a non-negative integer
 length and a string ending, `number` needs a number and 0–6
-decimals, `date` needs a unix timestamp and a string format,
+decimals, `date` needs a whole-second unix timestamp and a
+string format, `dateparse` needs a date string and a string
+format, the case filters and `slugify` take an optional locale
+string,
 `join` needs a list/map/string and a string separator, and
 `replace` needs two strings with a non-empty search string.
 
@@ -378,12 +382,26 @@ Notes:
 - `default` follows Jinja: it replaces an undefined/null value, or
   any falsy value with `default("x", true)`. `0`, `false` and `""`
   are real values and are kept otherwise.
-- `slugify` transliterates Latin-1 accents (`Crème brûlée` ->
-  `creme-brulee`), folds to lowercase, turns runs of anything else
-  into one `-`, and drops edge dashes.
+- `slugify` transliterates Latin (including Latin Extended and
+  Vietnamese), Greek, Cyrillic, Armenian, and Georgian letters
+  to ASCII (`Crème brûlée` -> `creme-brulee`, `Straße` ->
+  `strasse`, `Αθήνα` -> `athina`, `Москва` -> `moskva`), folds to
+  lowercase, drops combining marks onto their base letter, turns
+  runs of anything else into one `-`, and drops edge dashes.
+  Scripts with no Latin transliteration here (CJK, Arabic,
+  Hebrew, Indic) collapse to separators rather than being
+  guessed at.
 - `length`, `truncate`, `capitalize`, `upper`/`lower`/`title` count
-  and case-map characters, not bytes (case mapping covers ASCII,
-  Latin-1, Greek, and Cyrillic). Slicing (`first`/`last`/`list`/
+  and case-map characters, not bytes. Case mapping is the full
+  Unicode 15.1 default mapping for every cased codepoint,
+  including multi-character mappings (`ß` -> `SS`, `İ` -> `i` +
+  U+0307, `ﬀ` -> `FF`), titlecase mappings distinct from
+  uppercase (`ǆ` -> `ǅ`, `ß` -> `Ss`), and the context-sensitive
+  final sigma (`ΟΔΟΣ` -> `οδος`). The optional locale argument
+  (`upper("tr")`) applies Turkic (`tr`/`az`: `i` -> `İ`,
+  `I` -> `ı`) and Lithuanian (`lt`) tailorings; other well-formed
+  BCP 47 tags use the Unicode default, and a malformed tag is a
+  render error. Slicing (`first`/`last`/`list`/
   `truncate`/`reverse`, looping over a string) cuts on grapheme
   clusters, so combining marks, flags, and ZWJ emoji sequences
   are never split; visible text for `Safe` slicing decodes named
@@ -395,6 +413,20 @@ Notes:
   (`i64::MIN % -1` is `0`).
 - `number` groups thousands with commas and rounds to the given number
   of decimals (0 by default, at most 6).
+- `date` / `dateparse` are proleptic Gregorian, UTC, years
+  0000-9999, with English day/month names. Directives: `%Y %y %C
+  %m %b %h %B %d %e %j %a %A %w %u %U %W %G %g %V %H %k %I %l %M
+  %S %f %p %P %z %Z %s %F %T %R %r %D %n %t %%`. Both directions
+  are strict and fail-closed: an unknown directive, a bare
+  trailing `%`, an impossible date (`2023-02-29`, `1900-02-29`,
+  April 31), a weekday or repeated field that disagrees with the
+  date, a 12-hour time without AM/PM, a leap second, a non-zero
+  `%f`, trailing input, or a fractional timestamp is a render
+  error — nothing rolls over or truncates silently. `%y` uses
+  the POSIX pivot (69-99 -> 1969-1999, 00-68 -> 2000-2068)
+  unless `%C` pins the century; `%Z` parses only `UTC`/`GMT`
+  (other zone names are ambiguous) and `%z` parses `Z`, `+HHMM`,
+  and `+HH:MM` within -12:00..+14:00.
 
 ### Conditionals
 
@@ -581,9 +613,13 @@ string for unsafe HTML output positions without rendering it.
   (autoescaping is always on; use `| raw` per value), or
   `{% trans %}`. Indexing takes a literal key (`items[0]`,
   `user["name"]`), not a variable.
-- Case mapping covers ASCII, Latin-1, Greek, and Cyrillic; slugify
-  transliterates Latin-1 only. The `date` filter formats UTC with
-  English day/month names.
+- Case tables are pinned to Unicode 15.1; codepoints assigned
+  by later Unicode versions pass through unmapped until the
+  tables are regenerated. `slugify` transliterates the scripts
+  listed under Filters; other scripts become separators. The
+  `date`/`dateparse` filters are UTC-only with English day/month
+  names and years 0000-9999; named time zones other than
+  UTC/GMT are rejected rather than guessed.
 - Blocks always see the surrounding loop variables (Jinja's
   `scoped` behaviour); the `scoped` modifier is accepted and is a
   no-op.
@@ -657,7 +693,7 @@ templates, context sizes, feature mixes, or machines.
 
 ```bash
 blood check
-blood test    # 217 tests declared in source (214 in tests.blood,
+blood test    # 224 tests declared in source (221 in tests.blood,
               # 3 in fuzz_tests.blood), including deterministic
               # parser fuzz and XSS negative tests (cycle/filter
               # taint, json in attributes, urlencode/url schemes,
@@ -666,7 +702,7 @@ cd examples && blood run     # example app
 ```
 
 > CI is a pilot, not a release gate: `.github/workflows/ci.yml` runs
-> `blood check` and `blood test` with Blood 0.0.28 on `ubuntu-latest`
+> `blood check` and `blood test` with Blood 0.0.28 on `ubuntu-24.04`
 > for every push and pull request, and its first run passed at
 > `d0f1393`. It is probe-non-gate until a deliberately broken change
 > is shown to fail it, a second OS cell exists, and the check is

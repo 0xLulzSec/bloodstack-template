@@ -5,6 +5,39 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Full Unicode 15.1 case mapping for `upper`/`lower`/
+  `capitalize`/`title`: every cased codepoint, multi-character
+  mappings (ß -> SS, İ -> i + U+0307, ﬀ -> FF), titlecase
+  mappings distinct from uppercase (ǆ -> ǅ, ß -> Ss), and
+  context-sensitive final sigma. Optional locale argument with
+  Turkic (`tr`/`az`) and Lithuanian (`lt`) tailorings; a
+  malformed locale tag is a render error. Internal HTML/CSS/URL
+  comparisons stay ASCII-folded, as their specifications require.
+- `dateparse` filter: strict proleptic-Gregorian UTC parsing to
+  unix seconds (ISO week dates, %U/%W week dates, day-of-year,
+  English month/weekday names, UTC offsets), with impossible
+  dates, disagreeing fields, ambiguous 12-hour times, leap
+  seconds, and trailing input all rejected.
+- `.github/CODEOWNERS` (`* @0xLulzSec`); security reports now go
+  to anonymous@rebirth666.com (see SECURITY.md).
+
+### Changed
+
+- `slugify` transliterates Latin Extended/Vietnamese, Greek,
+  Cyrillic, Armenian, and Georgian in addition to Latin-1, and
+  ß/æ/œ/þ now expand (`strasse`, `aesop`, `oeuvre`, `th...`)
+  instead of collapsing to one letter.
+- `date` formatting is strict: unknown directives and a bare
+  trailing `%` are render errors instead of being copied
+  through, fractional timestamps are rejected instead of
+  truncated, `%Y` zero-pads to four digits, and `%j` zero-pads
+  to three. New directives: %C %U %W %G %g %V %u %w %k %l %f %P
+  %z %Z %s %F %T %R %r %D %n %t. 7 qc3 tests added (224
+  declared); one qc2-era assertion that expected an unknown
+  directive to pass through now expects the error.
+
 ### Fixed
 
 - QC2 Luna wave23 residuals re-verified against the main tree

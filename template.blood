@@ -564,15 +564,16 @@ enum Expr {
 enum Filter {
     Raw
     Escape
-    Upper
-    Lower
-    Capitalize
-    Title
+    Upper(Vec<Expr>)
+    Lower(Vec<Expr>)
+    Capitalize(Vec<Expr>)
+    Title(Vec<Expr>)
     Trim
     Length
     Default(Vec<Expr>)
     Join(Vec<Expr>)
     Date(Vec<Expr>)
+    DateParse(Vec<Expr>)
     Truncate(Vec<Expr>)
     UrlEncode
     Url
@@ -583,7 +584,7 @@ enum Filter {
     CssUrl
     Srcdoc
     Json
-    Slugify
+    Slugify(Vec<Expr>)
     Number(Vec<Expr>)
     Replace(Vec<Expr>)
     First
@@ -1089,38 +1090,1868 @@ fn push_cp(mut buf: std.bytes.Bytes, cp: u64) {
     }
 }
 
-// Case-map one codepoint: ASCII, Latin-1 letters, Greek and Cyrillic
-// ranges. Other scripts pass through unchanged.
-fn map_cp_case(cp: u64, upper: bool) -> u64 {
-    if upper {
-        if cp >= 97 && cp <= 122 { return cp - 32 }
-        if cp >= 224 && cp <= 254 && cp != 247 { return cp - 32 }
-        if cp == 255 { return 376 }
-        if cp >= 945 && cp <= 969 && cp != 962 { return cp - 32 }
-        if cp == 962 { return 931 }
-        if cp >= 1072 && cp <= 1103 { return cp - 32 }
-        if cp == 1105 { return 1025 }
-    } else {
-        if cp >= 65 && cp <= 90 { return cp + 32 }
-        if cp >= 192 && cp <= 222 && cp != 215 { return cp + 32 }
-        if cp == 376 { return 255 }
-        if cp >= 913 && cp <= 937 && cp != 930 { return cp + 32 }
-        if cp >= 1040 && cp <= 1071 { return cp + 32 }
-        if cp == 1025 { return 1105 }
+// ---------- Unicode case mapping (Unicode 15.1) ----------
+//
+// Full default case mappings for every cased codepoint, not just
+// ASCII/Latin-1/Greek/Cyrillic: multi-character mappings included
+// (ß -> SS, İ -> i + U+0307, ﬀ -> FF, Greek ypogegrammeni,
+// Armenian ligatures), titlecase mappings distinct from uppercase
+// (ǆ -> ǅ, ß -> Ss, ﬀ -> Ff), and the context-sensitive final
+// sigma (ΟΔΟΣ -> οδος but ΟΔΟΣΑ -> οδοσα). The tables below are
+// generated from the Unicode 15.1 default mappings and compressed
+// into range/parity rules; they are data, reviewed as data.
+//
+// Locale tailoring: the optional locale argument of
+// upper/lower/capitalize/title/slugify accepts a BCP 47 language
+// tag. Turkic (tr/az: i -> İ, I -> ı, İ -> i) and Lithuanian
+// (lt: I/J/Į keep the dot above under an accent, i + U+0307 loses
+// it on upper) tailorings are applied; every other well-formed
+// tag uses the Unicode default mapping, which is the correct
+// mapping for those languages. A malformed tag is a render
+// error, never silently treated as the default.
+//
+// mode: 0 = lower, 1 = upper, 2 = titlecase.
+// locale: 0 = default, 1 = tr/az, 2 = lt.
+// kind: 0 = lower, 1 = upper, 2 = title words, 3 = capitalize.
+
+fn case_locale_code(tag: str) -> Result<u64, str> {
+    if tag.is_empty() { return .Ok(0) }
+    if tag.len() > 35 {
+        return .Err("case locale tag is too long: ${tag}")
     }
-    cp
+    // Primary subtag: 2-3 ASCII letters. Later subtags: 1-8
+    // ASCII alphanumerics. Single/double hyphens only as
+    // separators, never leading, trailing, or doubled.
+    let primary = "".clone()
+    let seg_len: u64 = 0
+    let seg_index: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > tag.len() { break }
+        let at_end = i == tag.len()
+        let b = if at_end { 45 } else { tag.byte(i) }
+        if b == 45 {
+            if seg_len == 0 {
+                return .Err("bad case locale tag: ${tag}")
+            }
+            if seg_index == 0 && (seg_len < 2 || seg_len > 3) {
+                return .Err("bad case locale tag: ${tag}")
+            }
+            if seg_len > 8 {
+                return .Err("bad case locale tag: ${tag}")
+            }
+            seg_index = seg_index + 1
+            seg_len = 0
+        } else {
+            let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            let digit = b >= 48 && b <= 57
+            if !alpha && !digit {
+                return .Err("bad case locale tag: ${tag}")
+            }
+            if seg_index == 0 && !alpha {
+                return .Err("bad case locale tag: ${tag}")
+            }
+            if seg_index == 0 {
+                primary.push(byte_str(if b >= 65 && b <= 90 { b + 32 } else { b }))
+            }
+            seg_len = seg_len + 1
+        }
+        i = i + 1
+    }
+    if primary == "tr" || primary == "az" { return .Ok(1) }
+    if primary == "lt" { return .Ok(2) }
+    .Ok(0)
 }
 
-fn case_map(s: str, upper: bool) -> str {
+// ASCII-only fold for internal HTML/CSS/URL comparisons, whose
+// specifications are ASCII case-insensitive. Security checks must
+// not see Unicode expansions (ß -> SS) that a browser would not
+// perform, so they never use the Unicode mapper below.
+fn ascii_case_map(s: str, upper: bool) -> str {
     let buf = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
-        let decoded = decode_cp(s, i)
-        push_cp(mut buf, map_cp_case(decoded.0, upper))
-        i = i + decoded.1
+        let b = s.byte(i)
+        let mapped = if upper && b >= 97 && b <= 122 { b - 32 }
+            else if !upper && b >= 65 && b <= 90 { b + 32 }
+            else { b }
+        buf.push_byte(mapped)
+        i = i + 1
     }
-    buf.to_str() ?? s.clone()
+    bytes_to_str(buf)
+}
+
+fn case_single(cp: u64, mode: u64) -> u64 {
+    if mode == 0 { return case_lower_single(cp) }
+    if mode == 1 { return case_upper_single(cp) }
+    case_title_single(cp)
+}
+
+fn is_cased_cp(cp: u64) -> bool {
+    // Σ/σ/ς and the modifier-letter ranges are cased even where a
+    // mapping table entry alone would not say so.
+    cp == 931 || cp == 963 || cp == 962 || cp == 170 || cp == 186 ||
+        (cp >= 688 && cp <= 705) || (cp >= 736 && cp <= 740) ||
+        case_single(cp, 0) != 0 || case_single(cp, 1) != 0 ||
+        case_single(cp, 2) != 0
+}
+
+// Unicode Case_Ignorable approximation: combining marks, format
+// characters, modifier letters/symbols, and the MidLetter /
+// MidNumLet / Single_Quote word-break characters.
+fn is_case_ignorable(cp: u64) -> bool {
+    cp == 39 || cp == 173 || cp == 183 || cp == 903 || cp == 1523 ||
+        cp == 8217 || cp == 8231 || cp == 8729 || cp == 12539 ||
+        cp == 65287 || cp == 65294 || cp == 65306 ||
+        (cp >= 768 && cp <= 879) || (cp >= 1155 && cp <= 1161) ||
+        (cp >= 1425 && cp <= 1469) || cp == 1471 || cp == 1473 ||
+        (cp >= 1476 && cp <= 1479) || (cp >= 1552 && cp <= 1562) ||
+        (cp >= 1611 && cp <= 1631) || cp == 1648 ||
+        (cp >= 1750 && cp <= 1756) || (cp >= 3636 && cp <= 3642) ||
+        (cp >= 3655 && cp <= 3662) || (cp >= 6832 && cp <= 6911) ||
+        (cp >= 7616 && cp <= 7679) || (cp >= 8400 && cp <= 8447) ||
+        (cp >= 65024 && cp <= 65039) || (cp >= 65056 && cp <= 65071) ||
+        (cp >= 8203 && cp <= 8207) || (cp >= 8288 && cp <= 8292) ||
+        cp == 65279
+}
+
+fn push_case_mapped(mut buf: std.bytes.Bytes, cp: u64, mode: u64, locale: u64, final_sigma: bool) {
+    if locale == 1 {
+        // Turkic tailoring.
+        if mode != 0 && cp == 105 {
+            push_cp(mut buf, 304)
+            return
+        }
+        if mode != 0 && cp == 305 {
+            push_cp(mut buf, 73)
+            return
+        }
+        if mode == 0 && cp == 73 {
+            push_cp(mut buf, 305)
+            return
+        }
+        if mode == 0 && cp == 304 {
+            push_cp(mut buf, 105)
+            return
+        }
+    }
+    if locale == 2 && mode == 0 {
+        // Lithuanian precomposed I with an accent above keeps the
+        // dot: Ì -> i + U+0307 + U+0300 (likewise Í, Ĩ).
+        if cp == 204 || cp == 205 || cp == 296 {
+            push_cp(mut buf, 105)
+            push_cp(mut buf, 775)
+            push_cp(mut buf, if cp == 204 { 768 } else if cp == 205 { 769 } else { 771 })
+            return
+        }
+    }
+    if mode == 0 && cp == 931 {
+        push_cp(mut buf, if final_sigma { 962 } else { 963 })
+        return
+    }
+    if push_case_multi(mut buf, cp, mode) { return }
+    let single = case_single(cp, mode)
+    push_cp(mut buf, if single != 0 { single } else { cp })
+}
+
+// Is the Σ at byte offset `at` word-final? Cased letter before
+// (ignoring case-ignorable characters) and no cased letter after.
+fn sigma_is_final(s: str, at: u64, width: u64, prev_cased: bool, markup: bool) -> bool {
+    if !prev_cased { return false }
+    let i = at + width
+    loop {
+        if i >= s.len() { return true }
+        if markup {
+            let elen = entity_len(s, i)
+            if elen > 0 {
+                let cp = entity_codepoint(s[i + 1..i + elen - 1])
+                if cp > 0 && is_case_ignorable(cp) {
+                    i = i + elen
+                    continue
+                }
+                return !(cp > 0 && is_cased_cp(cp))
+            }
+        }
+        let decoded = decode_cp(s, i)
+        if is_case_ignorable(decoded.0) {
+            i = i + decoded.1
+            continue
+        }
+        return !is_cased_cp(decoded.0)
+    }
+}
+
+fn is_title_separator(cp: u64) -> bool {
+    cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 ||
+        cp == 32 || cp == 45 || cp == 95 || cp == 160 || cp == 5760 ||
+        cp == 34 || cp == 40 || cp == 41 || cp == 44 || cp == 46 ||
+        cp == 47 || cp == 58 || cp == 59 || cp == 63 || cp == 91 ||
+        cp == 92 || cp == 93 || cp == 123 || cp == 124 || cp == 125 ||
+        cp == 33 || cp == 60 || cp == 62 ||
+        (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 ||
+        cp == 8239 || cp == 8287 || cp == 12288
+}
+
+// One transform for lower/upper/title/capitalize over plain text
+// or safe markup. In markup, entities are copied verbatim (so
+// &lt; never becomes &LT;) but still count as their decoded
+// character for word/sigma context.
+fn case_transform(s: str, kind: u64, locale: u64, markup: bool) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let head_end = if kind == 3 { first_grapheme_end(s) } else { 0 }
+    let i: u64 = 0
+    let word_start = true
+    let prev_cased = false
+    let head_done = false
+    loop {
+        if i >= s.len() { break }
+        if markup {
+            let elen = entity_len(s, i)
+            if elen > 0 {
+                buf.push_str(s[i..i + elen])
+                let cp = entity_codepoint(s[i + 1..i + elen - 1])
+                if cp > 0 {
+                    if is_cased_cp(cp) { prev_cased = true }
+                    else if !is_case_ignorable(cp) { prev_cased = false }
+                }
+                i = i + elen
+                continue
+            }
+        }
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        let width = decoded.1
+        // Mode for this codepoint.
+        let is_letter = is_cased_cp(cp) ||
+            (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
+            (cp >= 192 && cp <= 255 && cp != 215 && cp != 247) ||
+            (cp >= 256 && !is_title_separator(cp) && !is_case_ignorable(cp))
+        let mode: u64 = if kind == 0 { 0 }
+            else if kind == 1 { 1 }
+            else if kind == 2 {
+                if is_letter && word_start { 2 } else { 0 }
+            } else if i < head_end && !head_done { 2 } else { 0 }
+        // Lithuanian: i/j/į + U+0307 loses the dot on upper/title.
+        if locale == 2 && mode != 0 &&
+            (cp == 105 || cp == 106 || cp == 303) &&
+            i + width < s.len() {
+            let next = decode_cp(s, i + width)
+            if next.0 == 775 {
+                push_case_mapped(mut buf, cp, mode, locale, false)
+                if is_cased_cp(cp) { prev_cased = true }
+                if kind == 2 && is_letter { word_start = false }
+                if i < head_end { head_done = true }
+                i = i + width + next.1
+                continue
+            }
+        }
+        let final_sigma = mode == 0 && cp == 931 &&
+            sigma_is_final(s, i, width, prev_cased, markup)
+        push_case_mapped(mut buf, cp, mode, locale, final_sigma)
+        // Lithuanian: I/J/Į before an accent above gains U+0307
+        // when lowered, so the dot is not lost under the accent.
+        if locale == 2 && mode == 0 &&
+            (cp == 73 || cp == 74 || cp == 302) &&
+            i + width < s.len() {
+            let next = decode_cp(s, i + width)
+            if next.0 == 768 || next.0 == 769 || next.0 == 771 {
+                push_cp(mut buf, 775)
+            }
+        }
+        if is_cased_cp(cp) { prev_cased = true }
+        else if !is_case_ignorable(cp) { prev_cased = false }
+        if kind == 2 {
+            if is_letter { word_start = false }
+            else if markup && (cp == 60 || cp == 62 || cp == 47) {
+                // Tag interior of safe markup is not a word.
+                word_start = false
+            }
+            else if is_title_separator(cp) { word_start = true }
+            // Digits, apostrophes and combining marks leave the
+            // word state unchanged: "123abc" -> "123Abc",
+            // "don't" -> "Don't".
+        }
+        if i < head_end { head_done = true }
+        i = i + width
+    }
+    bytes_to_str(buf)
+}
+
+fn case_map(s: str, upper: bool) -> str {
+    case_transform(s, if upper { 1 } else { 0 }, 0, false)
+}
+
+fn case_map_markup(s: str, upper: bool) -> str {
+    case_transform(s, if upper { 1 } else { 0 }, 0, true)
+}
+
+
+fn case_lower_single(cp: u64) -> u64 {
+    if cp < 9472 {
+        if cp >= 65 && cp <= 90 { return cp + 32 }
+        if cp >= 192 && cp <= 214 { return cp + 32 }
+        if cp >= 216 && cp <= 222 { return cp + 32 }
+        if cp >= 256 && cp <= 302 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 306 && cp <= 310 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 313 && cp <= 327 && cp % 2 == 1 { return cp + 1 }
+        if cp >= 330 && cp <= 374 && cp % 2 == 0 { return cp + 1 }
+        if cp == 376 { return cp - 121 }
+        if cp >= 377 && cp <= 381 && cp % 2 == 1 { return cp + 1 }
+        if cp == 385 { return cp + 210 }
+        if cp >= 386 && cp <= 388 && cp % 2 == 0 { return cp + 1 }
+        if cp == 390 { return cp + 206 }
+        if cp == 391 { return cp + 1 }
+        if cp >= 393 && cp <= 394 { return cp + 205 }
+        if cp == 395 { return cp + 1 }
+        if cp == 398 { return cp + 79 }
+        if cp == 399 { return cp + 202 }
+        if cp == 400 { return cp + 203 }
+        if cp == 401 { return cp + 1 }
+        if cp == 403 { return cp + 205 }
+        if cp == 404 { return cp + 207 }
+        if cp == 406 { return cp + 211 }
+        if cp == 407 { return cp + 209 }
+        if cp == 408 { return cp + 1 }
+        if cp == 412 { return cp + 211 }
+        if cp == 413 { return cp + 213 }
+        if cp == 415 { return cp + 214 }
+        if cp >= 416 && cp <= 420 && cp % 2 == 0 { return cp + 1 }
+        if cp == 422 { return cp + 218 }
+        if cp == 423 { return cp + 1 }
+        if cp == 425 { return cp + 218 }
+        if cp == 428 { return cp + 1 }
+        if cp == 430 { return cp + 218 }
+        if cp == 431 { return cp + 1 }
+        if cp >= 433 && cp <= 434 { return cp + 217 }
+        if cp >= 435 && cp <= 437 && cp % 2 == 1 { return cp + 1 }
+        if cp == 439 { return cp + 219 }
+        if cp == 440 { return cp + 1 }
+        if cp == 444 { return cp + 1 }
+        if cp == 452 { return cp + 2 }
+        if cp == 453 { return cp + 1 }
+        if cp == 455 { return cp + 2 }
+        if cp == 456 { return cp + 1 }
+        if cp == 458 { return cp + 2 }
+        if cp >= 459 && cp <= 475 && cp % 2 == 1 { return cp + 1 }
+        if cp >= 478 && cp <= 494 && cp % 2 == 0 { return cp + 1 }
+        if cp == 497 { return cp + 2 }
+        if cp >= 498 && cp <= 500 && cp % 2 == 0 { return cp + 1 }
+        if cp == 502 { return cp - 97 }
+        if cp == 503 { return cp - 56 }
+        if cp >= 504 && cp <= 542 && cp % 2 == 0 { return cp + 1 }
+        if cp == 544 { return cp - 130 }
+        if cp >= 546 && cp <= 562 && cp % 2 == 0 { return cp + 1 }
+        if cp == 570 { return cp + 10795 }
+        if cp == 571 { return cp + 1 }
+        if cp == 573 { return cp - 163 }
+        if cp == 574 { return cp + 10792 }
+        if cp == 577 { return cp + 1 }
+        if cp == 579 { return cp - 195 }
+        if cp == 580 { return cp + 69 }
+        if cp == 581 { return cp + 71 }
+        if cp >= 582 && cp <= 590 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 880 && cp <= 882 && cp % 2 == 0 { return cp + 1 }
+        if cp == 886 { return cp + 1 }
+        if cp == 895 { return cp + 116 }
+        if cp == 902 { return cp + 38 }
+        if cp >= 904 && cp <= 906 { return cp + 37 }
+        if cp == 908 { return cp + 64 }
+        if cp >= 910 && cp <= 911 { return cp + 63 }
+        if cp >= 913 && cp <= 929 { return cp + 32 }
+        if cp >= 931 && cp <= 939 { return cp + 32 }
+        if cp == 975 { return cp + 8 }
+        if cp >= 984 && cp <= 1006 && cp % 2 == 0 { return cp + 1 }
+        if cp == 1012 { return cp - 60 }
+        if cp == 1015 { return cp + 1 }
+        if cp == 1017 { return cp - 7 }
+        if cp == 1018 { return cp + 1 }
+        if cp >= 1021 && cp <= 1023 { return cp - 130 }
+        if cp >= 1024 && cp <= 1039 { return cp + 80 }
+        if cp >= 1040 && cp <= 1071 { return cp + 32 }
+        if cp >= 1120 && cp <= 1152 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 1162 && cp <= 1214 && cp % 2 == 0 { return cp + 1 }
+        if cp == 1216 { return cp + 15 }
+        if cp >= 1217 && cp <= 1229 && cp % 2 == 1 { return cp + 1 }
+        if cp >= 1232 && cp <= 1326 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 1329 && cp <= 1366 { return cp + 48 }
+        if cp >= 4256 && cp <= 4293 { return cp + 7264 }
+        if cp == 4295 { return cp + 7264 }
+        if cp == 4301 { return cp + 7264 }
+        if cp >= 5024 && cp <= 5103 { return cp + 38864 }
+        if cp >= 5104 && cp <= 5109 { return cp + 8 }
+        if cp >= 7312 && cp <= 7354 { return cp - 3008 }
+        if cp >= 7357 && cp <= 7359 { return cp - 3008 }
+        if cp >= 7680 && cp <= 7828 && cp % 2 == 0 { return cp + 1 }
+        if cp == 7838 { return cp - 7615 }
+        if cp >= 7840 && cp <= 7934 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 7944 && cp <= 7951 { return cp - 8 }
+        if cp >= 7960 && cp <= 7965 { return cp - 8 }
+        if cp >= 7976 && cp <= 7983 { return cp - 8 }
+        if cp >= 7992 && cp <= 7999 { return cp - 8 }
+        if cp >= 8008 && cp <= 8013 { return cp - 8 }
+        if cp >= 8025 && cp <= 8031 && cp % 2 == 1 { return cp - 8 }
+        if cp >= 8040 && cp <= 8047 { return cp - 8 }
+        if cp >= 8072 && cp <= 8079 { return cp - 8 }
+        if cp >= 8088 && cp <= 8095 { return cp - 8 }
+        if cp >= 8104 && cp <= 8111 { return cp - 8 }
+        if cp >= 8120 && cp <= 8121 { return cp - 8 }
+        if cp >= 8122 && cp <= 8123 { return cp - 74 }
+        if cp == 8124 { return cp - 9 }
+        if cp >= 8136 && cp <= 8139 { return cp - 86 }
+        if cp == 8140 { return cp - 9 }
+        if cp >= 8152 && cp <= 8153 { return cp - 8 }
+        if cp >= 8154 && cp <= 8155 { return cp - 100 }
+        if cp >= 8168 && cp <= 8169 { return cp - 8 }
+        if cp >= 8170 && cp <= 8171 { return cp - 112 }
+        if cp == 8172 { return cp - 7 }
+        if cp >= 8184 && cp <= 8185 { return cp - 128 }
+        if cp >= 8186 && cp <= 8187 { return cp - 126 }
+        if cp == 8188 { return cp - 9 }
+        if cp == 8486 { return cp - 7517 }
+        if cp == 8490 { return cp - 8383 }
+        if cp == 8491 { return cp - 8262 }
+        if cp == 8498 { return cp + 28 }
+        if cp >= 8544 && cp <= 8559 { return cp + 16 }
+        if cp == 8579 { return cp + 1 }
+        if cp >= 9398 && cp <= 9423 { return cp + 26 }
+        return 0
+    }
+    if cp < 40960 {
+        if cp >= 11264 && cp <= 11311 { return cp + 48 }
+        if cp == 11360 { return cp + 1 }
+        if cp == 11362 { return cp - 10743 }
+        if cp == 11363 { return cp - 3814 }
+        if cp == 11364 { return cp - 10727 }
+        if cp >= 11367 && cp <= 11371 && cp % 2 == 1 { return cp + 1 }
+        if cp == 11373 { return cp - 10780 }
+        if cp == 11374 { return cp - 10749 }
+        if cp == 11375 { return cp - 10783 }
+        if cp == 11376 { return cp - 10782 }
+        if cp == 11378 { return cp + 1 }
+        if cp == 11381 { return cp + 1 }
+        if cp >= 11390 && cp <= 11391 { return cp - 10815 }
+        if cp >= 11392 && cp <= 11490 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 11499 && cp <= 11501 && cp % 2 == 1 { return cp + 1 }
+        if cp == 11506 { return cp + 1 }
+        return 0
+    }
+    if cp < 1114112 {
+        if cp >= 42560 && cp <= 42604 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 42624 && cp <= 42650 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 42786 && cp <= 42798 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 42802 && cp <= 42862 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 42873 && cp <= 42875 && cp % 2 == 1 { return cp + 1 }
+        if cp == 42877 { return cp - 35332 }
+        if cp >= 42878 && cp <= 42886 && cp % 2 == 0 { return cp + 1 }
+        if cp == 42891 { return cp + 1 }
+        if cp == 42893 { return cp - 42280 }
+        if cp >= 42896 && cp <= 42898 && cp % 2 == 0 { return cp + 1 }
+        if cp >= 42902 && cp <= 42920 && cp % 2 == 0 { return cp + 1 }
+        if cp == 42922 { return cp - 42308 }
+        if cp == 42923 { return cp - 42319 }
+        if cp == 42924 { return cp - 42315 }
+        if cp == 42925 { return cp - 42305 }
+        if cp == 42926 { return cp - 42308 }
+        if cp == 42928 { return cp - 42258 }
+        if cp == 42929 { return cp - 42282 }
+        if cp == 42930 { return cp - 42261 }
+        if cp == 42931 { return cp + 928 }
+        if cp >= 42932 && cp <= 42946 && cp % 2 == 0 { return cp + 1 }
+        if cp == 42948 { return cp - 48 }
+        if cp == 42949 { return cp - 42307 }
+        if cp == 42950 { return cp - 35384 }
+        if cp >= 42951 && cp <= 42953 && cp % 2 == 1 { return cp + 1 }
+        if cp == 42960 { return cp + 1 }
+        if cp >= 42966 && cp <= 42968 && cp % 2 == 0 { return cp + 1 }
+        if cp == 42997 { return cp + 1 }
+        if cp >= 65313 && cp <= 65338 { return cp + 32 }
+        if cp >= 66560 && cp <= 66599 { return cp + 40 }
+        if cp >= 66736 && cp <= 66771 { return cp + 40 }
+        if cp >= 66928 && cp <= 66964 && cp % 2 == 0 { return cp + 39 }
+        if cp >= 66929 && cp <= 66937 && cp % 2 == 1 { return cp + 39 }
+        if cp >= 66941 && cp <= 66953 && cp % 2 == 1 { return cp + 39 }
+        if cp >= 66957 && cp <= 66961 && cp % 2 == 1 { return cp + 39 }
+        if cp == 66965 { return cp + 39 }
+        if cp >= 68736 && cp <= 68786 { return cp + 64 }
+        if cp >= 71840 && cp <= 71871 { return cp + 32 }
+        if cp >= 93760 && cp <= 93791 { return cp + 32 }
+        if cp >= 125184 && cp <= 125217 { return cp + 34 }
+        return 0
+    }
+    0
+}
+
+fn case_upper_single(cp: u64) -> u64 {
+    if cp < 9472 {
+        if cp >= 97 && cp <= 122 { return cp - 32 }
+        if cp == 181 { return cp + 743 }
+        if cp >= 224 && cp <= 246 { return cp - 32 }
+        if cp >= 248 && cp <= 254 { return cp - 32 }
+        if cp == 255 { return cp + 121 }
+        if cp >= 257 && cp <= 303 && cp % 2 == 1 { return cp - 1 }
+        if cp == 305 { return cp - 232 }
+        if cp >= 307 && cp <= 311 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 314 && cp <= 328 && cp % 2 == 0 { return cp - 1 }
+        if cp >= 331 && cp <= 375 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 378 && cp <= 382 && cp % 2 == 0 { return cp - 1 }
+        if cp == 383 { return cp - 300 }
+        if cp == 384 { return cp + 195 }
+        if cp >= 387 && cp <= 389 && cp % 2 == 1 { return cp - 1 }
+        if cp == 392 { return cp - 1 }
+        if cp == 396 { return cp - 1 }
+        if cp == 402 { return cp - 1 }
+        if cp == 405 { return cp + 97 }
+        if cp == 409 { return cp - 1 }
+        if cp == 410 { return cp + 163 }
+        if cp == 414 { return cp + 130 }
+        if cp >= 417 && cp <= 421 && cp % 2 == 1 { return cp - 1 }
+        if cp == 424 { return cp - 1 }
+        if cp == 429 { return cp - 1 }
+        if cp == 432 { return cp - 1 }
+        if cp >= 436 && cp <= 438 && cp % 2 == 0 { return cp - 1 }
+        if cp == 441 { return cp - 1 }
+        if cp == 445 { return cp - 1 }
+        if cp == 447 { return cp + 56 }
+        if cp == 453 { return cp - 1 }
+        if cp == 454 { return cp - 2 }
+        if cp == 456 { return cp - 1 }
+        if cp == 457 { return cp - 2 }
+        if cp == 459 { return cp - 1 }
+        if cp == 460 { return cp - 2 }
+        if cp >= 462 && cp <= 476 && cp % 2 == 0 { return cp - 1 }
+        if cp == 477 { return cp - 79 }
+        if cp >= 479 && cp <= 495 && cp % 2 == 1 { return cp - 1 }
+        if cp == 498 { return cp - 1 }
+        if cp == 499 { return cp - 2 }
+        if cp == 501 { return cp - 1 }
+        if cp >= 505 && cp <= 543 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 547 && cp <= 563 && cp % 2 == 1 { return cp - 1 }
+        if cp == 572 { return cp - 1 }
+        if cp >= 575 && cp <= 576 { return cp + 10815 }
+        if cp == 578 { return cp - 1 }
+        if cp >= 583 && cp <= 591 && cp % 2 == 1 { return cp - 1 }
+        if cp == 592 { return cp + 10783 }
+        if cp == 593 { return cp + 10780 }
+        if cp == 594 { return cp + 10782 }
+        if cp == 595 { return cp - 210 }
+        if cp == 596 { return cp - 206 }
+        if cp >= 598 && cp <= 599 { return cp - 205 }
+        if cp == 601 { return cp - 202 }
+        if cp == 603 { return cp - 203 }
+        if cp == 604 { return cp + 42319 }
+        if cp == 608 { return cp - 205 }
+        if cp == 609 { return cp + 42315 }
+        if cp == 611 { return cp - 207 }
+        if cp == 613 { return cp + 42280 }
+        if cp == 614 { return cp + 42308 }
+        if cp == 616 { return cp - 209 }
+        if cp == 617 { return cp - 211 }
+        if cp == 618 { return cp + 42308 }
+        if cp == 619 { return cp + 10743 }
+        if cp == 620 { return cp + 42305 }
+        if cp == 623 { return cp - 211 }
+        if cp == 625 { return cp + 10749 }
+        if cp == 626 { return cp - 213 }
+        if cp == 629 { return cp - 214 }
+        if cp == 637 { return cp + 10727 }
+        if cp == 640 { return cp - 218 }
+        if cp == 642 { return cp + 42307 }
+        if cp == 643 { return cp - 218 }
+        if cp == 647 { return cp + 42282 }
+        if cp == 648 { return cp - 218 }
+        if cp == 649 { return cp - 69 }
+        if cp >= 650 && cp <= 651 { return cp - 217 }
+        if cp == 652 { return cp - 71 }
+        if cp == 658 { return cp - 219 }
+        if cp == 669 { return cp + 42261 }
+        if cp == 670 { return cp + 42258 }
+        if cp == 837 { return cp + 84 }
+        if cp >= 881 && cp <= 883 && cp % 2 == 1 { return cp - 1 }
+        if cp == 887 { return cp - 1 }
+        if cp >= 891 && cp <= 893 { return cp + 130 }
+        if cp == 940 { return cp - 38 }
+        if cp >= 941 && cp <= 943 { return cp - 37 }
+        if cp >= 945 && cp <= 961 { return cp - 32 }
+        if cp == 962 { return cp - 31 }
+        if cp >= 963 && cp <= 971 { return cp - 32 }
+        if cp == 972 { return cp - 64 }
+        if cp >= 973 && cp <= 974 { return cp - 63 }
+        if cp == 976 { return cp - 62 }
+        if cp == 977 { return cp - 57 }
+        if cp == 981 { return cp - 47 }
+        if cp == 982 { return cp - 54 }
+        if cp == 983 { return cp - 8 }
+        if cp >= 985 && cp <= 1007 && cp % 2 == 1 { return cp - 1 }
+        if cp == 1008 { return cp - 86 }
+        if cp == 1009 { return cp - 80 }
+        if cp == 1010 { return cp + 7 }
+        if cp == 1011 { return cp - 116 }
+        if cp == 1013 { return cp - 96 }
+        if cp == 1016 { return cp - 1 }
+        if cp == 1019 { return cp - 1 }
+        if cp >= 1072 && cp <= 1103 { return cp - 32 }
+        if cp >= 1104 && cp <= 1119 { return cp - 80 }
+        if cp >= 1121 && cp <= 1153 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 1163 && cp <= 1215 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 1218 && cp <= 1230 && cp % 2 == 0 { return cp - 1 }
+        if cp == 1231 { return cp - 15 }
+        if cp >= 1233 && cp <= 1327 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 1377 && cp <= 1414 { return cp - 48 }
+        if cp >= 4304 && cp <= 4346 { return cp + 3008 }
+        if cp >= 4349 && cp <= 4351 { return cp + 3008 }
+        if cp >= 5112 && cp <= 5117 { return cp - 8 }
+        if cp == 7296 { return cp - 6254 }
+        if cp == 7297 { return cp - 6253 }
+        if cp == 7298 { return cp - 6244 }
+        if cp >= 7299 && cp <= 7300 { return cp - 6242 }
+        if cp == 7301 { return cp - 6243 }
+        if cp == 7302 { return cp - 6236 }
+        if cp == 7303 { return cp - 6181 }
+        if cp == 7304 { return cp + 35266 }
+        if cp == 7545 { return cp + 35332 }
+        if cp == 7549 { return cp + 3814 }
+        if cp == 7566 { return cp + 35384 }
+        if cp >= 7681 && cp <= 7829 && cp % 2 == 1 { return cp - 1 }
+        if cp == 7835 { return cp - 59 }
+        if cp >= 7841 && cp <= 7935 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 7936 && cp <= 7943 { return cp + 8 }
+        if cp >= 7952 && cp <= 7957 { return cp + 8 }
+        if cp >= 7968 && cp <= 7975 { return cp + 8 }
+        if cp >= 7984 && cp <= 7991 { return cp + 8 }
+        if cp >= 8000 && cp <= 8005 { return cp + 8 }
+        if cp >= 8017 && cp <= 8023 && cp % 2 == 1 { return cp + 8 }
+        if cp >= 8032 && cp <= 8039 { return cp + 8 }
+        if cp >= 8048 && cp <= 8049 { return cp + 74 }
+        if cp >= 8050 && cp <= 8053 { return cp + 86 }
+        if cp >= 8054 && cp <= 8055 { return cp + 100 }
+        if cp >= 8056 && cp <= 8057 { return cp + 128 }
+        if cp >= 8058 && cp <= 8059 { return cp + 112 }
+        if cp >= 8060 && cp <= 8061 { return cp + 126 }
+        if cp >= 8112 && cp <= 8113 { return cp + 8 }
+        if cp == 8126 { return cp - 7205 }
+        if cp >= 8144 && cp <= 8145 { return cp + 8 }
+        if cp >= 8160 && cp <= 8161 { return cp + 8 }
+        if cp == 8165 { return cp + 7 }
+        if cp == 8526 { return cp - 28 }
+        if cp >= 8560 && cp <= 8575 { return cp - 16 }
+        if cp == 8580 { return cp - 1 }
+        if cp >= 9424 && cp <= 9449 { return cp - 26 }
+        return 0
+    }
+    if cp < 40960 {
+        if cp >= 11312 && cp <= 11359 { return cp - 48 }
+        if cp == 11361 { return cp - 1 }
+        if cp == 11365 { return cp - 10795 }
+        if cp == 11366 { return cp - 10792 }
+        if cp >= 11368 && cp <= 11372 && cp % 2 == 0 { return cp - 1 }
+        if cp == 11379 { return cp - 1 }
+        if cp == 11382 { return cp - 1 }
+        if cp >= 11393 && cp <= 11491 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 11500 && cp <= 11502 && cp % 2 == 0 { return cp - 1 }
+        if cp == 11507 { return cp - 1 }
+        if cp >= 11520 && cp <= 11557 { return cp - 7264 }
+        if cp == 11559 { return cp - 7264 }
+        if cp == 11565 { return cp - 7264 }
+        return 0
+    }
+    if cp < 1114112 {
+        if cp >= 42561 && cp <= 42605 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42625 && cp <= 42651 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42787 && cp <= 42799 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42803 && cp <= 42863 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42874 && cp <= 42876 && cp % 2 == 0 { return cp - 1 }
+        if cp >= 42879 && cp <= 42887 && cp % 2 == 1 { return cp - 1 }
+        if cp == 42892 { return cp - 1 }
+        if cp >= 42897 && cp <= 42899 && cp % 2 == 1 { return cp - 1 }
+        if cp == 42900 { return cp + 48 }
+        if cp >= 42903 && cp <= 42921 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42933 && cp <= 42947 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42952 && cp <= 42954 && cp % 2 == 0 { return cp - 1 }
+        if cp == 42961 { return cp - 1 }
+        if cp >= 42967 && cp <= 42969 && cp % 2 == 1 { return cp - 1 }
+        if cp == 42998 { return cp - 1 }
+        if cp == 43859 { return cp - 928 }
+        if cp >= 43888 && cp <= 43967 { return cp - 38864 }
+        if cp >= 65345 && cp <= 65370 { return cp - 32 }
+        if cp >= 66600 && cp <= 66639 { return cp - 40 }
+        if cp >= 66776 && cp <= 66811 { return cp - 40 }
+        if cp >= 66967 && cp <= 67003 && cp % 2 == 1 { return cp - 39 }
+        if cp >= 66968 && cp <= 66976 && cp % 2 == 0 { return cp - 39 }
+        if cp >= 66980 && cp <= 66992 && cp % 2 == 0 { return cp - 39 }
+        if cp >= 66996 && cp <= 67000 && cp % 2 == 0 { return cp - 39 }
+        if cp == 67004 { return cp - 39 }
+        if cp >= 68800 && cp <= 68850 { return cp - 64 }
+        if cp >= 71872 && cp <= 71903 { return cp - 32 }
+        if cp >= 93792 && cp <= 93823 { return cp - 32 }
+        if cp >= 125218 && cp <= 125251 { return cp - 34 }
+        return 0
+    }
+    0
+}
+
+fn case_title_single(cp: u64) -> u64 {
+    if cp < 9472 {
+        if cp >= 97 && cp <= 122 { return cp - 32 }
+        if cp == 181 { return cp + 743 }
+        if cp >= 224 && cp <= 246 { return cp - 32 }
+        if cp >= 248 && cp <= 254 { return cp - 32 }
+        if cp == 255 { return cp + 121 }
+        if cp >= 257 && cp <= 303 && cp % 2 == 1 { return cp - 1 }
+        if cp == 305 { return cp - 232 }
+        if cp >= 307 && cp <= 311 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 314 && cp <= 328 && cp % 2 == 0 { return cp - 1 }
+        if cp >= 331 && cp <= 375 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 378 && cp <= 382 && cp % 2 == 0 { return cp - 1 }
+        if cp == 383 { return cp - 300 }
+        if cp == 384 { return cp + 195 }
+        if cp >= 387 && cp <= 389 && cp % 2 == 1 { return cp - 1 }
+        if cp == 392 { return cp - 1 }
+        if cp == 396 { return cp - 1 }
+        if cp == 402 { return cp - 1 }
+        if cp == 405 { return cp + 97 }
+        if cp == 409 { return cp - 1 }
+        if cp == 410 { return cp + 163 }
+        if cp == 414 { return cp + 130 }
+        if cp >= 417 && cp <= 421 && cp % 2 == 1 { return cp - 1 }
+        if cp == 424 { return cp - 1 }
+        if cp == 429 { return cp - 1 }
+        if cp == 432 { return cp - 1 }
+        if cp >= 436 && cp <= 438 && cp % 2 == 0 { return cp - 1 }
+        if cp == 441 { return cp - 1 }
+        if cp == 445 { return cp - 1 }
+        if cp == 447 { return cp + 56 }
+        if cp == 452 { return cp + 1 }
+        if cp == 454 { return cp - 1 }
+        if cp == 455 { return cp + 1 }
+        if cp == 457 { return cp - 1 }
+        if cp == 458 { return cp + 1 }
+        if cp >= 460 && cp <= 476 && cp % 2 == 0 { return cp - 1 }
+        if cp == 477 { return cp - 79 }
+        if cp >= 479 && cp <= 495 && cp % 2 == 1 { return cp - 1 }
+        if cp == 497 { return cp + 1 }
+        if cp >= 499 && cp <= 501 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 505 && cp <= 543 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 547 && cp <= 563 && cp % 2 == 1 { return cp - 1 }
+        if cp == 572 { return cp - 1 }
+        if cp >= 575 && cp <= 576 { return cp + 10815 }
+        if cp == 578 { return cp - 1 }
+        if cp >= 583 && cp <= 591 && cp % 2 == 1 { return cp - 1 }
+        if cp == 592 { return cp + 10783 }
+        if cp == 593 { return cp + 10780 }
+        if cp == 594 { return cp + 10782 }
+        if cp == 595 { return cp - 210 }
+        if cp == 596 { return cp - 206 }
+        if cp >= 598 && cp <= 599 { return cp - 205 }
+        if cp == 601 { return cp - 202 }
+        if cp == 603 { return cp - 203 }
+        if cp == 604 { return cp + 42319 }
+        if cp == 608 { return cp - 205 }
+        if cp == 609 { return cp + 42315 }
+        if cp == 611 { return cp - 207 }
+        if cp == 613 { return cp + 42280 }
+        if cp == 614 { return cp + 42308 }
+        if cp == 616 { return cp - 209 }
+        if cp == 617 { return cp - 211 }
+        if cp == 618 { return cp + 42308 }
+        if cp == 619 { return cp + 10743 }
+        if cp == 620 { return cp + 42305 }
+        if cp == 623 { return cp - 211 }
+        if cp == 625 { return cp + 10749 }
+        if cp == 626 { return cp - 213 }
+        if cp == 629 { return cp - 214 }
+        if cp == 637 { return cp + 10727 }
+        if cp == 640 { return cp - 218 }
+        if cp == 642 { return cp + 42307 }
+        if cp == 643 { return cp - 218 }
+        if cp == 647 { return cp + 42282 }
+        if cp == 648 { return cp - 218 }
+        if cp == 649 { return cp - 69 }
+        if cp >= 650 && cp <= 651 { return cp - 217 }
+        if cp == 652 { return cp - 71 }
+        if cp == 658 { return cp - 219 }
+        if cp == 669 { return cp + 42261 }
+        if cp == 670 { return cp + 42258 }
+        if cp == 837 { return cp + 84 }
+        if cp >= 881 && cp <= 883 && cp % 2 == 1 { return cp - 1 }
+        if cp == 887 { return cp - 1 }
+        if cp >= 891 && cp <= 893 { return cp + 130 }
+        if cp == 940 { return cp - 38 }
+        if cp >= 941 && cp <= 943 { return cp - 37 }
+        if cp >= 945 && cp <= 961 { return cp - 32 }
+        if cp == 962 { return cp - 31 }
+        if cp >= 963 && cp <= 971 { return cp - 32 }
+        if cp == 972 { return cp - 64 }
+        if cp >= 973 && cp <= 974 { return cp - 63 }
+        if cp == 976 { return cp - 62 }
+        if cp == 977 { return cp - 57 }
+        if cp == 981 { return cp - 47 }
+        if cp == 982 { return cp - 54 }
+        if cp == 983 { return cp - 8 }
+        if cp >= 985 && cp <= 1007 && cp % 2 == 1 { return cp - 1 }
+        if cp == 1008 { return cp - 86 }
+        if cp == 1009 { return cp - 80 }
+        if cp == 1010 { return cp + 7 }
+        if cp == 1011 { return cp - 116 }
+        if cp == 1013 { return cp - 96 }
+        if cp == 1016 { return cp - 1 }
+        if cp == 1019 { return cp - 1 }
+        if cp >= 1072 && cp <= 1103 { return cp - 32 }
+        if cp >= 1104 && cp <= 1119 { return cp - 80 }
+        if cp >= 1121 && cp <= 1153 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 1163 && cp <= 1215 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 1218 && cp <= 1230 && cp % 2 == 0 { return cp - 1 }
+        if cp == 1231 { return cp - 15 }
+        if cp >= 1233 && cp <= 1327 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 1377 && cp <= 1414 { return cp - 48 }
+        if cp >= 5112 && cp <= 5117 { return cp - 8 }
+        if cp == 7296 { return cp - 6254 }
+        if cp == 7297 { return cp - 6253 }
+        if cp == 7298 { return cp - 6244 }
+        if cp >= 7299 && cp <= 7300 { return cp - 6242 }
+        if cp == 7301 { return cp - 6243 }
+        if cp == 7302 { return cp - 6236 }
+        if cp == 7303 { return cp - 6181 }
+        if cp == 7304 { return cp + 35266 }
+        if cp == 7545 { return cp + 35332 }
+        if cp == 7549 { return cp + 3814 }
+        if cp == 7566 { return cp + 35384 }
+        if cp >= 7681 && cp <= 7829 && cp % 2 == 1 { return cp - 1 }
+        if cp == 7835 { return cp - 59 }
+        if cp >= 7841 && cp <= 7935 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 7936 && cp <= 7943 { return cp + 8 }
+        if cp >= 7952 && cp <= 7957 { return cp + 8 }
+        if cp >= 7968 && cp <= 7975 { return cp + 8 }
+        if cp >= 7984 && cp <= 7991 { return cp + 8 }
+        if cp >= 8000 && cp <= 8005 { return cp + 8 }
+        if cp >= 8017 && cp <= 8023 && cp % 2 == 1 { return cp + 8 }
+        if cp >= 8032 && cp <= 8039 { return cp + 8 }
+        if cp >= 8048 && cp <= 8049 { return cp + 74 }
+        if cp >= 8050 && cp <= 8053 { return cp + 86 }
+        if cp >= 8054 && cp <= 8055 { return cp + 100 }
+        if cp >= 8056 && cp <= 8057 { return cp + 128 }
+        if cp >= 8058 && cp <= 8059 { return cp + 112 }
+        if cp >= 8060 && cp <= 8061 { return cp + 126 }
+        if cp >= 8064 && cp <= 8071 { return cp + 8 }
+        if cp >= 8080 && cp <= 8087 { return cp + 8 }
+        if cp >= 8096 && cp <= 8103 { return cp + 8 }
+        if cp >= 8112 && cp <= 8113 { return cp + 8 }
+        if cp == 8115 { return cp + 9 }
+        if cp == 8126 { return cp - 7205 }
+        if cp == 8131 { return cp + 9 }
+        if cp >= 8144 && cp <= 8145 { return cp + 8 }
+        if cp >= 8160 && cp <= 8161 { return cp + 8 }
+        if cp == 8165 { return cp + 7 }
+        if cp == 8179 { return cp + 9 }
+        if cp == 8526 { return cp - 28 }
+        if cp >= 8560 && cp <= 8575 { return cp - 16 }
+        if cp == 8580 { return cp - 1 }
+        if cp >= 9424 && cp <= 9449 { return cp - 26 }
+        return 0
+    }
+    if cp < 40960 {
+        if cp >= 11312 && cp <= 11359 { return cp - 48 }
+        if cp == 11361 { return cp - 1 }
+        if cp == 11365 { return cp - 10795 }
+        if cp == 11366 { return cp - 10792 }
+        if cp >= 11368 && cp <= 11372 && cp % 2 == 0 { return cp - 1 }
+        if cp == 11379 { return cp - 1 }
+        if cp == 11382 { return cp - 1 }
+        if cp >= 11393 && cp <= 11491 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 11500 && cp <= 11502 && cp % 2 == 0 { return cp - 1 }
+        if cp == 11507 { return cp - 1 }
+        if cp >= 11520 && cp <= 11557 { return cp - 7264 }
+        if cp == 11559 { return cp - 7264 }
+        if cp == 11565 { return cp - 7264 }
+        return 0
+    }
+    if cp < 1114112 {
+        if cp >= 42561 && cp <= 42605 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42625 && cp <= 42651 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42787 && cp <= 42799 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42803 && cp <= 42863 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42874 && cp <= 42876 && cp % 2 == 0 { return cp - 1 }
+        if cp >= 42879 && cp <= 42887 && cp % 2 == 1 { return cp - 1 }
+        if cp == 42892 { return cp - 1 }
+        if cp >= 42897 && cp <= 42899 && cp % 2 == 1 { return cp - 1 }
+        if cp == 42900 { return cp + 48 }
+        if cp >= 42903 && cp <= 42921 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42933 && cp <= 42947 && cp % 2 == 1 { return cp - 1 }
+        if cp >= 42952 && cp <= 42954 && cp % 2 == 0 { return cp - 1 }
+        if cp == 42961 { return cp - 1 }
+        if cp >= 42967 && cp <= 42969 && cp % 2 == 1 { return cp - 1 }
+        if cp == 42998 { return cp - 1 }
+        if cp == 43859 { return cp - 928 }
+        if cp >= 43888 && cp <= 43967 { return cp - 38864 }
+        if cp >= 65345 && cp <= 65370 { return cp - 32 }
+        if cp >= 66600 && cp <= 66639 { return cp - 40 }
+        if cp >= 66776 && cp <= 66811 { return cp - 40 }
+        if cp >= 66967 && cp <= 67003 && cp % 2 == 1 { return cp - 39 }
+        if cp >= 66968 && cp <= 66976 && cp % 2 == 0 { return cp - 39 }
+        if cp >= 66980 && cp <= 66992 && cp % 2 == 0 { return cp - 39 }
+        if cp >= 66996 && cp <= 67000 && cp % 2 == 0 { return cp - 39 }
+        if cp == 67004 { return cp - 39 }
+        if cp >= 68800 && cp <= 68850 { return cp - 64 }
+        if cp >= 71872 && cp <= 71903 { return cp - 32 }
+        if cp >= 93792 && cp <= 93823 { return cp - 32 }
+        if cp >= 125218 && cp <= 125251 { return cp - 34 }
+        return 0
+    }
+    0
+}
+
+fn push_case_multi(mut buf: std.bytes.Bytes, cp: u64, mode: u64) -> bool {
+    if mode == 0 {
+        if cp == 304 {
+            push_cp(mut buf, 105)
+            push_cp(mut buf, 775)
+            return true
+        }
+    }
+    if mode == 1 {
+        if cp == 223 {
+            push_cp(mut buf, 83)
+            push_cp(mut buf, 83)
+            return true
+        }
+        if cp == 329 {
+            push_cp(mut buf, 700)
+            push_cp(mut buf, 78)
+            return true
+        }
+        if cp == 496 {
+            push_cp(mut buf, 74)
+            push_cp(mut buf, 780)
+            return true
+        }
+        if cp == 912 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 944 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 1415 {
+            push_cp(mut buf, 1333)
+            push_cp(mut buf, 1362)
+            return true
+        }
+        if cp == 7830 {
+            push_cp(mut buf, 72)
+            push_cp(mut buf, 817)
+            return true
+        }
+        if cp == 7831 {
+            push_cp(mut buf, 84)
+            push_cp(mut buf, 776)
+            return true
+        }
+        if cp == 7832 {
+            push_cp(mut buf, 87)
+            push_cp(mut buf, 778)
+            return true
+        }
+        if cp == 7833 {
+            push_cp(mut buf, 89)
+            push_cp(mut buf, 778)
+            return true
+        }
+        if cp == 7834 {
+            push_cp(mut buf, 65)
+            push_cp(mut buf, 702)
+            return true
+        }
+        if cp == 8016 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            return true
+        }
+        if cp == 8018 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            push_cp(mut buf, 768)
+            return true
+        }
+        if cp == 8020 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 8022 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8064 {
+            push_cp(mut buf, 7944)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8065 {
+            push_cp(mut buf, 7945)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8066 {
+            push_cp(mut buf, 7946)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8067 {
+            push_cp(mut buf, 7947)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8068 {
+            push_cp(mut buf, 7948)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8069 {
+            push_cp(mut buf, 7949)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8070 {
+            push_cp(mut buf, 7950)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8071 {
+            push_cp(mut buf, 7951)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8072 {
+            push_cp(mut buf, 7944)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8073 {
+            push_cp(mut buf, 7945)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8074 {
+            push_cp(mut buf, 7946)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8075 {
+            push_cp(mut buf, 7947)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8076 {
+            push_cp(mut buf, 7948)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8077 {
+            push_cp(mut buf, 7949)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8078 {
+            push_cp(mut buf, 7950)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8079 {
+            push_cp(mut buf, 7951)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8080 {
+            push_cp(mut buf, 7976)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8081 {
+            push_cp(mut buf, 7977)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8082 {
+            push_cp(mut buf, 7978)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8083 {
+            push_cp(mut buf, 7979)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8084 {
+            push_cp(mut buf, 7980)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8085 {
+            push_cp(mut buf, 7981)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8086 {
+            push_cp(mut buf, 7982)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8087 {
+            push_cp(mut buf, 7983)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8088 {
+            push_cp(mut buf, 7976)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8089 {
+            push_cp(mut buf, 7977)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8090 {
+            push_cp(mut buf, 7978)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8091 {
+            push_cp(mut buf, 7979)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8092 {
+            push_cp(mut buf, 7980)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8093 {
+            push_cp(mut buf, 7981)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8094 {
+            push_cp(mut buf, 7982)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8095 {
+            push_cp(mut buf, 7983)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8096 {
+            push_cp(mut buf, 8040)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8097 {
+            push_cp(mut buf, 8041)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8098 {
+            push_cp(mut buf, 8042)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8099 {
+            push_cp(mut buf, 8043)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8100 {
+            push_cp(mut buf, 8044)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8101 {
+            push_cp(mut buf, 8045)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8102 {
+            push_cp(mut buf, 8046)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8103 {
+            push_cp(mut buf, 8047)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8104 {
+            push_cp(mut buf, 8040)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8105 {
+            push_cp(mut buf, 8041)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8106 {
+            push_cp(mut buf, 8042)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8107 {
+            push_cp(mut buf, 8043)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8108 {
+            push_cp(mut buf, 8044)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8109 {
+            push_cp(mut buf, 8045)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8110 {
+            push_cp(mut buf, 8046)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8111 {
+            push_cp(mut buf, 8047)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8114 {
+            push_cp(mut buf, 8122)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8115 {
+            push_cp(mut buf, 913)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8116 {
+            push_cp(mut buf, 902)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8118 {
+            push_cp(mut buf, 913)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8119 {
+            push_cp(mut buf, 913)
+            push_cp(mut buf, 834)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8124 {
+            push_cp(mut buf, 913)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8130 {
+            push_cp(mut buf, 8138)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8131 {
+            push_cp(mut buf, 919)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8132 {
+            push_cp(mut buf, 905)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8134 {
+            push_cp(mut buf, 919)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8135 {
+            push_cp(mut buf, 919)
+            push_cp(mut buf, 834)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8140 {
+            push_cp(mut buf, 919)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8146 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 768)
+            return true
+        }
+        if cp == 8147 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 8150 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8151 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8162 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 768)
+            return true
+        }
+        if cp == 8163 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 8164 {
+            push_cp(mut buf, 929)
+            push_cp(mut buf, 787)
+            return true
+        }
+        if cp == 8166 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8167 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8178 {
+            push_cp(mut buf, 8186)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8179 {
+            push_cp(mut buf, 937)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8180 {
+            push_cp(mut buf, 911)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8182 {
+            push_cp(mut buf, 937)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8183 {
+            push_cp(mut buf, 937)
+            push_cp(mut buf, 834)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 8188 {
+            push_cp(mut buf, 937)
+            push_cp(mut buf, 921)
+            return true
+        }
+        if cp == 64256 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 70)
+            return true
+        }
+        if cp == 64257 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 73)
+            return true
+        }
+        if cp == 64258 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 76)
+            return true
+        }
+        if cp == 64259 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 73)
+            return true
+        }
+        if cp == 64260 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 76)
+            return true
+        }
+        if cp == 64261 {
+            push_cp(mut buf, 83)
+            push_cp(mut buf, 84)
+            return true
+        }
+        if cp == 64262 {
+            push_cp(mut buf, 83)
+            push_cp(mut buf, 84)
+            return true
+        }
+        if cp == 64275 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1350)
+            return true
+        }
+        if cp == 64276 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1333)
+            return true
+        }
+        if cp == 64277 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1339)
+            return true
+        }
+        if cp == 64278 {
+            push_cp(mut buf, 1358)
+            push_cp(mut buf, 1350)
+            return true
+        }
+        if cp == 64279 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1341)
+            return true
+        }
+    }
+    if mode == 2 {
+        if cp == 223 {
+            push_cp(mut buf, 83)
+            push_cp(mut buf, 115)
+            return true
+        }
+        if cp == 329 {
+            push_cp(mut buf, 700)
+            push_cp(mut buf, 78)
+            return true
+        }
+        if cp == 496 {
+            push_cp(mut buf, 74)
+            push_cp(mut buf, 780)
+            return true
+        }
+        if cp == 912 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 944 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 1415 {
+            push_cp(mut buf, 1333)
+            push_cp(mut buf, 1410)
+            return true
+        }
+        if cp == 7830 {
+            push_cp(mut buf, 72)
+            push_cp(mut buf, 817)
+            return true
+        }
+        if cp == 7831 {
+            push_cp(mut buf, 84)
+            push_cp(mut buf, 776)
+            return true
+        }
+        if cp == 7832 {
+            push_cp(mut buf, 87)
+            push_cp(mut buf, 778)
+            return true
+        }
+        if cp == 7833 {
+            push_cp(mut buf, 89)
+            push_cp(mut buf, 778)
+            return true
+        }
+        if cp == 7834 {
+            push_cp(mut buf, 65)
+            push_cp(mut buf, 702)
+            return true
+        }
+        if cp == 8016 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            return true
+        }
+        if cp == 8018 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            push_cp(mut buf, 768)
+            return true
+        }
+        if cp == 8020 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 8022 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 787)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8114 {
+            push_cp(mut buf, 8122)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8116 {
+            push_cp(mut buf, 902)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8118 {
+            push_cp(mut buf, 913)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8119 {
+            push_cp(mut buf, 913)
+            push_cp(mut buf, 834)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8130 {
+            push_cp(mut buf, 8138)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8132 {
+            push_cp(mut buf, 905)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8134 {
+            push_cp(mut buf, 919)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8135 {
+            push_cp(mut buf, 919)
+            push_cp(mut buf, 834)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8146 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 768)
+            return true
+        }
+        if cp == 8147 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 8150 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8151 {
+            push_cp(mut buf, 921)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8162 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 768)
+            return true
+        }
+        if cp == 8163 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 769)
+            return true
+        }
+        if cp == 8164 {
+            push_cp(mut buf, 929)
+            push_cp(mut buf, 787)
+            return true
+        }
+        if cp == 8166 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8167 {
+            push_cp(mut buf, 933)
+            push_cp(mut buf, 776)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8178 {
+            push_cp(mut buf, 8186)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8180 {
+            push_cp(mut buf, 911)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 8182 {
+            push_cp(mut buf, 937)
+            push_cp(mut buf, 834)
+            return true
+        }
+        if cp == 8183 {
+            push_cp(mut buf, 937)
+            push_cp(mut buf, 834)
+            push_cp(mut buf, 837)
+            return true
+        }
+        if cp == 64256 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 102)
+            return true
+        }
+        if cp == 64257 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 105)
+            return true
+        }
+        if cp == 64258 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 108)
+            return true
+        }
+        if cp == 64259 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 102)
+            push_cp(mut buf, 105)
+            return true
+        }
+        if cp == 64260 {
+            push_cp(mut buf, 70)
+            push_cp(mut buf, 102)
+            push_cp(mut buf, 108)
+            return true
+        }
+        if cp == 64261 {
+            push_cp(mut buf, 83)
+            push_cp(mut buf, 116)
+            return true
+        }
+        if cp == 64262 {
+            push_cp(mut buf, 83)
+            push_cp(mut buf, 116)
+            return true
+        }
+        if cp == 64275 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1398)
+            return true
+        }
+        if cp == 64276 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1381)
+            return true
+        }
+        if cp == 64277 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1387)
+            return true
+        }
+        if cp == 64278 {
+            push_cp(mut buf, 1358)
+            push_cp(mut buf, 1398)
+            return true
+        }
+        if cp == 64279 {
+            push_cp(mut buf, 1348)
+            push_cp(mut buf, 1389)
+            return true
+        }
+    }
+    false
+}
+
+fn slug_translit(cp: u64) -> str {
+    if cp == 170 || (cp >= 224 && cp <= 229) || cp == 257 || cp == 259 || cp == 261 || cp == 462 { return "a".clone() }
+    if cp == 479 || cp == 481 || cp == 507 || cp == 513 || cp == 515 || cp == 551 { return "a".clone() }
+    if cp == 593 || cp == 940 || cp == 945 || cp == 1072 || cp == 1233 || cp == 1235 { return "a".clone() }
+    if cp == 1377 || cp == 4304 || cp == 7468 || cp == 7491 || cp == 7681 || cp == 7841 { return "a".clone() }
+    if cp == 7843 || cp == 7845 || cp == 7847 || cp == 7849 || cp == 7851 || cp == 7853 { return "a".clone() }
+    if cp == 7855 || cp == 7857 || cp == 7859 || cp == 7861 || cp == 7863 || (cp >= 7936 && cp <= 7943) { return "a".clone() }
+    if cp == 8048 || cp == 8049 || (cp >= 8064 && cp <= 8071) || (cp >= 8112 && cp <= 8116) || cp == 8118 || cp == 8119 { return "a".clone() }
+    if cp == 8336 || cp == 9424 || cp == 65345 { return "a".clone() }
+    if cp == 230 { return "ae".clone() }
+    if cp == 946 || cp == 1073 || cp == 1378 || cp == 4305 || cp == 7470 || cp == 7495 { return "b".clone() }
+    if cp == 7683 || cp == 7685 || cp == 7687 || cp == 8492 || cp == 9425 || cp == 65346 { return "b".clone() }
+    if cp == 231 || cp == 263 || cp == 265 || cp == 267 || cp == 269 || cp == 1112 { return "c".clone() }
+    if cp == 7580 || cp == 7689 || cp == 8450 || cp == 8493 || cp == 8573 || cp == 9426 { return "c".clone() }
+    if cp == 65347 { return "c".clone() }
+    if cp == 967 || cp == 1095 || cp == 1269 || cp == 1395 || cp == 1401 || cp == 4329 { return "ch".clone() }
+    if cp == 4333 { return "ch".clone() }
+    if cp == 240 || cp == 271 || cp == 273 || cp == 948 || cp == 1076 || cp == 1380 { return "d".clone() }
+    if cp == 4307 || cp == 7472 || cp == 7496 || cp == 7691 || cp == 7693 || cp == 7695 { return "d".clone() }
+    if cp == 7697 || cp == 7699 || cp == 8517 || cp == 8518 || cp == 8574 || cp == 9427 { return "d".clone() }
+    if cp == 65348 { return "d".clone() }
+    if cp == 1106 { return "dj".clone() }
+    if cp == 454 || cp == 499 || cp == 1109 || cp == 1393 || cp == 4331 { return "dz".clone() }
+    if cp == 1115 || cp == 1119 { return "dzh".clone() }
+    if (cp >= 232 && cp <= 235) || cp == 275 || cp == 277 || cp == 279 || cp == 281 || cp == 283 { return "e".clone() }
+    if cp == 517 || cp == 519 || cp == 553 || cp == 601 || cp == 603 || cp == 941 { return "e".clone() }
+    if cp == 949 || cp == 1077 || cp == 1101 || cp == 1104 || cp == 1105 || cp == 1123 { return "e".clone() }
+    if cp == 1127 || cp == 1135 || cp == 1137 || cp == 1139 || cp == 1239 || cp == 1261 { return "e".clone() }
+    if cp == 1381 || cp == 1383 || cp == 4308 || cp == 7473 || cp == 7497 || cp == 7701 { return "e".clone() }
+    if cp == 7703 || cp == 7705 || cp == 7707 || cp == 7709 || cp == 7865 || cp == 7867 { return "e".clone() }
+    if cp == 7869 || cp == 7871 || cp == 7873 || cp == 7875 || cp == 7877 || cp == 7879 { return "e".clone() }
+    if (cp >= 7952 && cp <= 7957) || cp == 8050 || cp == 8051 || cp == 8337 || cp == 8495 || cp == 8496 { return "e".clone() }
+    if cp == 8519 || cp == 9428 || cp == 65349 { return "e".clone() }
+    if cp == 1415 { return "ev".clone() }
+    if cp == 402 || cp == 1092 || cp == 1131 || cp == 1414 || cp == 7584 || cp == 7711 { return "f".clone() }
+    if cp == 8497 || cp == 9429 || cp == 65350 { return "f".clone() }
+    if cp == 8507 { return "fax".clone() }
+    if cp == 285 || cp == 287 || cp == 289 || cp == 291 || cp == 487 || cp == 501 { return "g".clone() }
+    if cp == 611 || cp == 947 || cp == 1075 || cp == 1107 || cp == 1169 || cp == 1379 { return "g".clone() }
+    if cp == 4306 || cp == 7475 || cp == 7501 || cp == 7713 || cp == 8458 || cp == 9430 { return "g".clone() }
+    if cp == 65351 { return "g".clone() }
+    if cp == 1394 || cp == 4326 { return "gh".clone() }
+    if cp == 1116 { return "gj".clone() }
+    if cp == 293 || cp == 295 || cp == 543 || cp == 688 || cp == 1392 || cp == 4336 { return "h".clone() }
+    if cp == 7476 || cp == 7715 || cp == 7717 || cp == 7719 || cp == 7721 || cp == 7723 { return "h".clone() }
+    if cp == 7830 || cp == 8341 || (cp >= 8459 && cp <= 8462) || cp == 9431 || cp == 65352 { return "h".clone() }
+    if (cp >= 236 && cp <= 239) || cp == 297 || cp == 299 || cp == 301 || cp == 303 || cp == 305 { return "i".clone() }
+    if cp == 464 || cp == 521 || cp == 523 || cp == 618 || cp == 912 || cp == 942 { return "i".clone() }
+    if cp == 943 || cp == 951 || cp == 953 || cp == 970 || cp == 1080 || cp == 1110 { return "i".clone() }
+    if cp == 1251 || cp == 1253 || cp == 1387 || cp == 4312 || cp == 7477 || cp == 7522 { return "i".clone() }
+    if cp == 7725 || cp == 7727 || cp == 7881 || cp == 7883 || (cp >= 7968 && cp <= 7975) || (cp >= 7984 && cp <= 7991) { return "i".clone() }
+    if (cp >= 8052 && cp <= 8055) || (cp >= 8080 && cp <= 8087) || cp == 8126 || (cp >= 8130 && cp <= 8132) || cp == 8134 || cp == 8135 { return "i".clone() }
+    if (cp >= 8144 && cp <= 8147) || cp == 8150 || cp == 8151 || cp == 8305 || cp == 8464 || cp == 8465 { return "i".clone() }
+    if cp == 8505 || cp == 8520 || cp == 8560 || cp == 9432 || cp == 65353 { return "i".clone() }
+    if cp == 8561 { return "ii".clone() }
+    if cp == 8562 { return "iii".clone() }
+    if cp == 307 { return "ij".clone() }
+    if cp == 8563 { return "iv".clone() }
+    if cp == 8568 { return "ix".clone() }
+    if cp == 309 || cp == 496 || cp == 690 || cp == 1403 || cp == 4335 || cp == 7478 { return "j".clone() }
+    if cp == 8521 || cp == 9433 || cp == 65354 { return "j".clone() }
+    if cp == 311 || cp == 312 || cp == 489 || cp == 954 || cp == 1082 || cp == 1391 { return "k".clone() }
+    if cp == 4313 || cp == 4325 || cp == 7479 || cp == 7503 || cp == 7729 || cp == 7731 { return "k".clone() }
+    if cp == 7733 || cp == 8342 || cp == 9434 || cp == 65355 { return "k".clone() }
+    if cp == 1093 || cp == 1389 || cp == 4334 { return "kh".clone() }
+    if cp == 1117 { return "kj".clone() }
+    if cp == 314 || cp == 316 || cp == 318 || cp == 322 || cp == 737 || cp == 955 { return "l".clone() }
+    if cp == 1083 || cp == 1388 || cp == 4314 || cp == 7480 || cp == 7735 || cp == 7737 { return "l".clone() }
+    if cp == 7739 || cp == 7741 || cp == 8343 || cp == 8466 || cp == 8467 || cp == 8572 { return "l".clone() }
+    if cp == 9435 || cp == 65356 { return "l".clone() }
+    if cp == 457 || cp == 1113 { return "lj".clone() }
+    if cp == 956 || cp == 1084 || cp == 1396 || cp == 4315 || cp == 7481 || cp == 7504 { return "m".clone() }
+    if cp == 7743 || cp == 7745 || cp == 7747 || cp == 8344 || cp == 8499 || cp == 8575 { return "m".clone() }
+    if cp == 9436 || cp == 65357 { return "m".clone() }
+    if cp == 64276 { return "me".clone() }
+    if cp == 64277 { return "mi".clone() }
+    if cp == 64279 { return "mkh".clone() }
+    if cp == 64275 { return "mn".clone() }
+    if cp == 241 || cp == 324 || cp == 326 || cp == 328 || cp == 329 || cp == 331 { return "n".clone() }
+    if cp == 505 || cp == 957 || cp == 1085 || cp == 1398 || cp == 4316 || cp == 7482 { return "n".clone() }
+    if cp == 7749 || cp == 7751 || cp == 7753 || cp == 7755 || cp == 8319 || cp == 8345 { return "n".clone() }
+    if cp == 8469 || cp == 9437 || cp == 65358 { return "n".clone() }
+    if cp == 460 || cp == 1114 { return "nj".clone() }
+    if cp == 8470 { return "no".clone() }
+    if cp == 186 || (cp >= 242 && cp <= 246) || cp == 248 || cp == 333 || cp == 335 || cp == 337 { return "o".clone() }
+    if cp == 417 || cp == 466 || cp == 491 || cp == 493 || cp == 525 || cp == 527 { return "o".clone() }
+    if cp == 555 || cp == 557 || cp == 559 || cp == 561 || cp == 596 || cp == 959 { return "o".clone() }
+    if cp == 969 || cp == 972 || cp == 974 || cp == 1086 || cp == 1141 || cp == 1143 { return "o".clone() }
+    if cp == 1145 || cp == 1147 || cp == 1149 || cp == 1151 || cp == 1153 || cp == 1255 { return "o".clone() }
+    if cp == 1400 || cp == 1413 || cp == 4317 || cp == 7484 || cp == 7506 || cp == 7757 { return "o".clone() }
+    if cp == 7759 || cp == 7761 || cp == 7763 || cp == 7885 || cp == 7887 || cp == 7889 { return "o".clone() }
+    if cp == 7891 || cp == 7893 || cp == 7895 || cp == 7897 || cp == 7899 || cp == 7901 { return "o".clone() }
+    if cp == 7903 || cp == 7905 || cp == 7907 || (cp >= 8000 && cp <= 8005) || (cp >= 8032 && cp <= 8039) || cp == 8056 { return "o".clone() }
+    if cp == 8057 || cp == 8060 || cp == 8061 || (cp >= 8096 && cp <= 8103) || (cp >= 8178 && cp <= 8180) || cp == 8182 { return "o".clone() }
+    if cp == 8183 || cp == 8338 || cp == 8500 || cp == 9438 || cp == 65359 { return "o".clone() }
+    if cp == 339 { return "oe".clone() }
+    if cp == 960 || cp == 1087 || cp == 1402 || cp == 4318 || cp == 7486 || cp == 7510 { return "p".clone() }
+    if cp == 7765 || cp == 7767 || cp == 8346 || cp == 8473 || cp == 9439 || cp == 65360 { return "p".clone() }
+    if cp == 966 || cp == 1411 || cp == 4324 { return "ph".clone() }
+    if cp == 968 { return "ps".clone() }
+    if cp == 1412 || cp == 4327 || cp == 8474 || cp == 9440 || cp == 65361 { return "q".clone() }
+    if cp == 341 || cp == 343 || cp == 345 || cp == 529 || cp == 531 || cp == 691 { return "r".clone() }
+    if cp == 961 || cp == 1088 || cp == 1404 || cp == 1408 || cp == 4320 || cp == 7487 { return "r".clone() }
+    if cp == 7523 || cp == 7769 || cp == 7771 || cp == 7773 || cp == 7775 || cp == 8164 { return "r".clone() }
+    if cp == 8165 || (cp >= 8475 && cp <= 8477) || cp == 9441 || cp == 65362 { return "r".clone() }
+    if cp == 8360 { return "rs".clone() }
+    if cp == 347 || cp == 349 || cp == 351 || cp == 353 || cp == 383 || cp == 537 { return "s".clone() }
+    if cp == 738 || cp == 962 || cp == 963 || cp == 1089 || cp == 1405 || cp == 4321 { return "s".clone() }
+    if cp == 7777 || cp == 7779 || cp == 7781 || cp == 7783 || cp == 7785 || cp == 7835 { return "s".clone() }
+    if cp == 8347 || cp == 9442 || cp == 65363 { return "s".clone() }
+    if cp == 1096 || cp == 1399 || cp == 4328 { return "sh".clone() }
+    if cp == 1097 { return "shch".clone() }
+    if cp == 8480 { return "sm".clone() }
+    if cp == 223 { return "ss".clone() }
+    if cp == 355 || cp == 357 || cp == 359 || cp == 539 || cp == 964 || cp == 1090 { return "t".clone() }
+    if cp == 1407 || cp == 4311 || cp == 4322 || cp == 7488 || cp == 7511 || cp == 7787 { return "t".clone() }
+    if cp == 7789 || cp == 7791 || cp == 7793 || cp == 7831 || cp == 8348 || cp == 9443 { return "t".clone() }
+    if cp == 65364 { return "t".clone() }
+    if cp == 8481 { return "tel".clone() }
+    if cp == 254 || cp == 952 || cp == 1385 { return "th".clone() }
+    if cp == 8482 { return "tm".clone() }
+    if cp == 1094 || cp == 1390 || cp == 1409 || cp == 4330 || cp == 4332 { return "ts".clone() }
+    if (cp >= 249 && cp <= 252) || cp == 361 || cp == 363 || cp == 365 || cp == 367 || cp == 369 { return "u".clone() }
+    if cp == 371 || cp == 432 || cp == 468 || cp == 470 || cp == 472 || cp == 474 { return "u".clone() }
+    if cp == 476 || cp == 533 || cp == 535 || cp == 650 || cp == 1091 || cp == 1118 { return "u".clone() }
+    if cp == 1263 || cp == 1265 || cp == 1267 || cp == 4323 || cp == 7489 || cp == 7512 { return "u".clone() }
+    if cp == 7524 || cp == 7795 || cp == 7797 || cp == 7799 || cp == 7801 || cp == 7803 { return "u".clone() }
+    if cp == 7909 || cp == 7911 || cp == 7913 || cp == 7915 || cp == 7917 || cp == 7919 { return "u".clone() }
+    if cp == 7921 || cp == 9444 || cp == 65365 { return "u".clone() }
+    if cp == 652 || cp == 1074 || cp == 1406 || cp == 4309 || cp == 7515 || cp == 7525 { return "v".clone() }
+    if cp == 7805 || cp == 7807 || cp == 8564 || cp == 9445 || cp == 65366 { return "v".clone() }
+    if cp == 8565 { return "vi".clone() }
+    if cp == 8566 { return "vii".clone() }
+    if cp == 8567 { return "viii".clone() }
+    if cp == 64278 { return "vn".clone() }
+    if cp == 373 || cp == 695 || cp == 1410 || cp == 7490 || cp == 7809 || cp == 7811 { return "w".clone() }
+    if cp == 7813 || cp == 7815 || cp == 7817 || cp == 7832 || cp == 9446 || cp == 65367 { return "w".clone() }
+    if cp == 739 || cp == 958 || cp == 7819 || cp == 7821 || cp == 8339 || cp == 8569 { return "x".clone() }
+    if cp == 9447 || cp == 65368 { return "x".clone() }
+    if cp == 8570 { return "xi".clone() }
+    if cp == 8571 { return "xii".clone() }
+    if cp == 253 || cp == 255 || cp == 375 || cp == 563 || cp == 696 || cp == 944 { return "y".clone() }
+    if cp == 965 || cp == 971 || cp == 973 || cp == 1081 || cp == 1099 || cp == 1133 { return "y".clone() }
+    if cp == 1273 || cp == 1384 || cp == 1397 || cp == 7823 || cp == 7833 || cp == 7923 { return "y".clone() }
+    if cp == 7925 || cp == 7927 || cp == 7929 || (cp >= 8016 && cp <= 8023) || cp == 8058 || cp == 8059 { return "y".clone() }
+    if (cp >= 8160 && cp <= 8163) || cp == 8166 || cp == 8167 || cp == 9448 || cp == 65369 { return "y".clone() }
+    if cp == 1103 { return "ya".clone() }
+    if cp == 1108 { return "ye".clone() }
+    if cp == 1111 { return "yi".clone() }
+    if cp == 1102 { return "yu".clone() }
+    if cp == 378 || cp == 380 || cp == 382 || cp == 950 || cp == 1079 || cp == 1247 { return "z".clone() }
+    if cp == 1382 || cp == 4310 || cp == 7611 || cp == 7825 || cp == 7827 || cp == 7829 { return "z".clone() }
+    if cp == 8484 || cp == 8488 || cp == 9449 || cp == 65370 { return "z".clone() }
+    if cp == 1078 || cp == 1218 || cp == 1245 || cp == 1386 || cp == 4319 { return "zh".clone() }
+    "".clone()
 }
 
 // Length of an HTML entity at byte i ("&lt;", "&#39;", "&#x27;"),
@@ -1141,24 +2972,6 @@ fn entity_len(s: str, i: u64) -> u64 {
         if !ok { return 0 }
         j = j + 1
     }
-}
-
-fn case_map_markup(s: str, upper: bool) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    loop {
-        if i >= s.len() { break }
-        let elen = entity_len(s, i)
-        if elen > 0 {
-            buf.push_str(s[i..i + elen])
-            i = i + elen
-            continue
-        }
-        let decoded = decode_cp(s, i)
-        push_cp(mut buf, map_cp_case(decoded.0, upper))
-        i = i + decoded.1
-    }
-    buf.to_str() ?? s.clone()
 }
 
 fn char_count(s: str) -> u64 {
@@ -1437,7 +3250,7 @@ fn safe_url(raw: str) -> str {
         let b = cleaned.byte(j)
         if b == 47 || b == 63 || b == 35 { break }
         if b == 58 {
-            let scheme = case_map(cleaned[0..j].clone(), false)
+            let scheme = ascii_case_map(cleaned[0..j].clone(), false)
             if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
                 return cleaned.clone()
             }
@@ -1854,7 +3667,7 @@ fn css_value_token(mut p: CssValueParser, depth: u64) -> bool {
         } else { break }
     }
     if p.pos < p.src.len() && p.src.byte(p.pos) == 40 {
-        let name = case_map(p.src[start..p.pos].clone(), false)
+        let name = ascii_case_map(p.src[start..p.pos].clone(), false)
         if !css_value_function_allowed(name) { return false }
         if depth >= 8 { return false }
         p.pos = p.pos + 1
@@ -1921,99 +3734,55 @@ fn css_value_safe(raw: str) -> bool {
     p.pos >= p.src.len()
 }
 
-// ASCII base letter for a Latin-1 accented codepoint, 0 when none.
-fn slug_base(cp: u64) -> u8 {
-    if (cp >= 192 && cp <= 197) || (cp >= 224 && cp <= 229) { return 97 }
-    if cp == 198 || cp == 230 { return 97 }
-    if cp == 199 || cp == 231 { return 99 }
-    if (cp >= 200 && cp <= 203) || (cp >= 232 && cp <= 235) { return 101 }
-    if (cp >= 204 && cp <= 207) || (cp >= 236 && cp <= 239) { return 105 }
-    if cp == 208 || cp == 240 { return 100 }
-    if cp == 209 || cp == 241 { return 110 }
-    if (cp >= 210 && cp <= 214) || (cp >= 242 && cp <= 246) || cp == 216 || cp == 248 { return 111 }
-    if (cp >= 217 && cp <= 220) || (cp >= 249 && cp <= 252) { return 117 }
-    if cp == 221 || cp == 253 || cp == 255 { return 121 }
-    if cp == 222 || cp == 254 { return 116 }
-    if cp == 223 { return 115 }
-    0
-}
-
-fn slugify(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
+// Slugify: lowercase with the full Unicode mapper (locale
+// tailoring included), then transliterate to ASCII. Latin
+// (including Latin Extended and Vietnamese), Greek, Cyrillic,
+// Armenian and Georgian letters transliterate; combining marks
+// are dropped onto their base letter, so decomposed and
+// precomposed spellings slugify alike. Anything else becomes a
+// word separator. A slug is ASCII by definition: scripts with
+// no Latin transliteration here (CJK, Arabic, Hebrew, Indic)
+// collapse to separators rather than being guessed at.
+fn slugify_locale(s: str, locale: u64) -> str {
+    let lowered = case_transform(s, 0, locale, false)
+    let buf = std.bytes.Bytes.with_capacity(lowered.len())
     let i: u64 = 0
     let last_dash = true
     loop {
-        if i >= s.len() { break }
-        let decoded = decode_cp(s, i)
+        if i >= lowered.len() { break }
+        let decoded = decode_cp(lowered, i)
         let cp = decoded.0
         i = i + decoded.1
-        if cp >= 65 && cp <= 90 {
-            buf.push_byte((cp + 32).to_u8())
-            last_dash = false
-        } else if (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) {
+        if (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) {
             buf.push_byte(cp.to_u8())
             last_dash = false
-        } else if slug_base(cp) != 0 {
-            buf.push_byte(slug_base(cp))
-            last_dash = false
-        } else if !last_dash {
-            buf.push_byte(45)
-            last_dash = true
+        } else if cp == 1098 || cp == 1100 {
+            // Cyrillic hard/soft sign: silent in transliteration.
+            continue
+        } else if is_case_ignorable(cp) && cp >= 768 {
+            // Combining mark: its base letter already emitted.
+            continue
+        } else {
+            let base = slug_translit(cp)
+            if !base.is_empty() {
+                buf.push_str(base)
+                last_dash = false
+            } else if !last_dash {
+                buf.push_byte(45)
+                last_dash = true
+            }
         }
     }
     let out = bytes_to_str(buf)
     if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
 }
 
-fn title_case(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    let word_start = true
-    loop {
-        if i >= s.len() { break }
-        let decoded = decode_cp(s, i)
-        let cp = decoded.0
-        i = i + decoded.1
-        let is_letter = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
-            (cp >= 192 && cp <= 255 && cp != 215 && cp != 247) || cp >= 256
-        if is_letter {
-            push_cp(mut buf, map_cp_case(cp, word_start))
-            word_start = false
-        } else {
-            push_cp(mut buf, cp)
-            word_start = cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 45 || cp == 95
-        }
-    }
-    buf.to_str() ?? s.clone()
-}
+fn slugify(s: str) -> str { slugify_locale(s, 0) }
 
-fn title_case_markup(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    let word_start = true
-    loop {
-        if i >= s.len() { break }
-        let elen = entity_len(s, i)
-        if elen > 0 {
-            buf.push_str(s[i..i + elen])
-            i = i + elen
-            continue
-        }
-        let decoded = decode_cp(s, i)
-        let cp = decoded.0
-        i = i + decoded.1
-        let is_letter = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
-            (cp >= 192 && cp <= 255 && cp != 215 && cp != 247) || cp >= 256
-        if is_letter {
-            push_cp(mut buf, map_cp_case(cp, word_start))
-            word_start = false
-        } else {
-            push_cp(mut buf, cp)
-            word_start = cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 45 || cp == 95
-        }
-    }
-    buf.to_str() ?? s.clone()
-}
+fn title_case(s: str) -> str { case_transform(s, 2, 0, false) }
+
+fn title_case_markup(s: str) -> str { case_transform(s, 2, 0, true) }
+
 
 fn truncate_str(s: str, n: u64, end: str) -> str {
     // Jinja-compatible leeway: strings up to n + 5 grapheme
@@ -2250,6 +4019,21 @@ fn sort_values(xs: Vec<Value>) -> Vec<Value> {
 fn filter_arg(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, args: Vec<Expr>, index: u64, fallback: Value) -> Result<Value, str> {
     if index >= args.len() { return .Ok(fallback.clone()) }
     eval_expr(e, ctx, mut stack, mut env, args[index])
+}
+
+// Optional locale argument shared by the case filters and
+// slugify. A non-string or malformed tag is a render error.
+fn filter_locale(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, args: Vec<Expr>) -> Result<u64, str> {
+    if args.is_empty() { return .Ok(0) }
+    let arg_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Text("".clone()))
+    if arg_r is .Err(msg) { return .Err(msg.clone()) }
+    let arg_value = match arg_r { .Ok(x) => x, .Err(_) => Value.Null }
+    let tag = match arg_value {
+        .Text(t) => t.clone(),
+        .Safe(t) => t.clone(),
+        _ => return .Err("case locale must be a string".clone()),
+    }
+    case_locale_code(tag)
 }
 
 // Apply one filter. Returns (value, raw).
@@ -2500,31 +4284,38 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
             if was_safe { return .Ok((v.clone(), true)) }
             .Ok((.Safe(escape_value(v)), true))
         },
-        .Upper => .Ok((text_or_safe(if was_safe { case_map_markup(display(v), true) } else { case_map(display(v), true) }, was_safe), was_safe)),
-        .Lower => .Ok((text_or_safe(if was_safe { case_map_markup(display(v), false) } else { case_map(display(v), false) }, was_safe), was_safe)),
-        .Capitalize => {
+        .Upper(args) => {
+            let locale_r = filter_locale(e, ctx, mut stack, mut env, args)
+            if locale_r is .Err(msg) { return .Err(msg.clone()) }
+            let locale = match locale_r { .Ok(x) => x, .Err(_) => 0 }
+            .Ok((text_or_safe(case_transform(display(v), 1, locale, was_safe), was_safe), was_safe))
+        },
+        .Lower(args) => {
+            let locale_r = filter_locale(e, ctx, mut stack, mut env, args)
+            if locale_r is .Err(msg) { return .Err(msg.clone()) }
+            let locale = match locale_r { .Ok(x) => x, .Err(_) => 0 }
+            .Ok((text_or_safe(case_transform(display(v), 0, locale, was_safe), was_safe), was_safe))
+        },
+        .Capitalize(args) => {
+            let locale_r = filter_locale(e, ctx, mut stack, mut env, args)
+            if locale_r is .Err(msg) { return .Err(msg.clone()) }
+            let locale = match locale_r { .Ok(x) => x, .Err(_) => 0 }
             // Slicing head/tail off safe markup can split an entity;
             // capitalize the visible text and downgrade to Text.
             if was_safe {
                 let vis = visible_text(display(v))
-                if vis.is_empty() { return .Ok((.Text("".clone()), false)) }
-                let vend = first_grapheme_end(vis)
-                let vhead = case_map(vis[0..vend].clone(), true)
-                let vtail = case_map(vis[vend..vis.len()].clone(), false)
-                return .Ok((.Text("${vhead}${vtail}"), false))
+                return .Ok((.Text(case_transform(vis, 3, locale, false)), false))
             }
             let s = display(v)
             if s.is_empty() { return .Ok((v.clone(), was_safe)) }
-            let end = first_grapheme_end(s)
-            let head = case_map(s[0..end].clone(), true)
-            let tail = if was_safe {
-                case_map_markup(s[end..s.len()].clone(), false)
-            } else {
-                case_map(s[end..s.len()].clone(), false)
-            }
-            .Ok((text_or_safe("${head}${tail}", was_safe), was_safe))
+            .Ok((text_or_safe(case_transform(s, 3, locale, false), was_safe), was_safe))
         },
-        .Title => .Ok((text_or_safe(if was_safe { title_case_markup(display(v)) } else { title_case(display(v)) }, was_safe), was_safe)),
+        .Title(args) => {
+            let locale_r = filter_locale(e, ctx, mut stack, mut env, args)
+            if locale_r is .Err(msg) { return .Err(msg.clone()) }
+            let locale = match locale_r { .Ok(x) => x, .Err(_) => 0 }
+            .Ok((text_or_safe(case_transform(display(v), 2, locale, was_safe), was_safe), was_safe))
+        },
         .Trim => .Ok((text_or_safe(display(v).trim(), was_safe), was_safe)),
         .Length => {
             if env.strict {
@@ -2597,15 +4388,39 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
             }
             let secs = match v {
                 .Int(n) => n,
+                // A fractional timestamp is never silently
+                // truncated to whole seconds.
                 .Float(f) => if f != f || f > 253402300799.0 || f < -62167219200.0 {
                     return .Err("date filter timestamp out of supported range".clone())
+                } else if f != f.to_i64().to_f64() {
+                    return .Err("date filter timestamp must be whole seconds".clone())
                 } else { f.to_i64() },
                 _ => return .Err("date filter needs a unix timestamp number".clone()),
             }
             if secs > 253402300799 || secs < -62167219200 {
                 return .Err("date filter timestamp out of supported range".clone())
             }
-            .Ok((.Text(format_date(secs, fmt)), false))
+            let formatted = format_date(secs, fmt)
+            if formatted is .Err(msg) { return .Err(msg.clone()) }
+            .Ok((.Text(match formatted { .Ok(t) => t.clone(), .Err(_) => "".clone() }), false))
+        },
+        .DateParse(args) => {
+            let fmt_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Text("%Y-%m-%d".clone()))
+            if fmt_r is .Err(msg) { return .Err(msg.clone()) }
+            let fmt_value = match fmt_r { .Ok(x) => x, .Err(_) => Value.Null }
+            let fmt = match fmt_value {
+                .Text(t) => t.clone(),
+                .Safe(t) => t.clone(),
+                _ => return .Err("dateparse format must be a string".clone()),
+            }
+            let input = match v {
+                .Text(t) => t.clone(),
+                .Safe(t) => t.clone(),
+                _ => return .Err("dateparse filter needs a date string".clone()),
+            }
+            let parsed = parse_date(input, fmt)
+            if parsed is .Err(msg) { return .Err(msg.clone()) }
+            .Ok((.Int(match parsed { .Ok(n) => n, .Err(_) => 0 }), false))
         },
         .Truncate(args) => {
             let n_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Int(255))
@@ -2671,7 +4486,12 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
             }
             .Ok((.Safe(escape_html(display(v))), true))
         },
-        .Slugify => .Ok((.Text(slugify(display(v))), false)),
+        .Slugify(args) => {
+            let locale_r = filter_locale(e, ctx, mut stack, mut env, args)
+            if locale_r is .Err(msg) { return .Err(msg.clone()) }
+            let locale = match locale_r { .Ok(x) => x, .Err(_) => 0 }
+            .Ok((.Text(slugify_locale(display(v), locale)), false))
+        },
         .Number(args) => {
             let d_r = filter_arg(e, ctx, mut stack, mut env, args, 0, .Int(0))
             if d_r is .Err(msg) { return .Err(msg.clone()) }
@@ -2913,16 +4733,50 @@ fn min_max_value(v: Value, want_min: bool) -> Value {
     }
 }
 
-fn pad2(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+// ---------- date format / parse (proleptic Gregorian, UTC) ----------
+//
+// Supported range: 0000-01-01 00:00:00 UTC through
+// 9999-12-31 23:59:59 UTC (unix seconds -62167219200 ..
+// 253402300799). Formatting and parsing are strict and
+// fail-closed: an unknown directive, a trailing %, an
+// out-of-range field, an impossible calendar date (2023-02-29,
+// 1900-02-29, April 31), a weekday that disagrees with the date,
+// an ambiguous 12-hour time without AM/PM, a leap second, a
+// non-zero sub-second field, trailing input, or fields that
+// disagree with each other are all render errors. Nothing is
+// silently truncated, rolled over, or copied through.
+//
+// Directives: %Y %y %C %m %b %h %B %d %e %j %a %A %w %u %U %W
+// %G %g %V %H %k %I %l %M %S %f %p %P %z %Z %s %F %T %R %r %D
+// %n %t %%. %e/%k/%l are unpadded on output (existing behaviour)
+// and accept an optional leading space on input. %y uses the
+// POSIX pivot (69-99 -> 1969-1999, 00-68 -> 2000-2068) unless
+// %C pins the century. %Z is UTC on output; on input only UTC
+// and GMT are accepted, because other zone names are ambiguous.
+// %z on input accepts Z, +HHMM, and +HH:MM within -12:00..+14:00.
 
-fn format_date(secs: i64, pat: str) -> str {
-    // Floor division so negative timestamps land on the right day.
-    let days = if secs >= 0 { secs / 86400 } else { 0 - ((0 - secs + 86399) / 86400) }
-    let rem = secs - days * 86400
-    let hh = rem / 3600
-    let mm = (rem - hh * 3600) / 60
-    let ss = rem - hh * 3600 - mm * 60
-    // civil from days (Howard Hinnant algorithm)
+fn is_leap_year(yr: i64) -> bool {
+    (yr % 4 == 0 && yr % 100 != 0) || yr % 400 == 0
+}
+
+fn days_in_month(yr: i64, mo: i64) -> i64 {
+    if mo == 2 { return if is_leap_year(yr) { 29 } else { 28 } }
+    if mo == 4 || mo == 6 || mo == 9 || mo == 11 { return 30 }
+    31
+}
+
+// Days since 1970-01-01 for a civil date (Hinnant algorithm).
+fn days_from_civil(yr: i64, mo: i64, d: i64) -> i64 {
+    let y = if mo <= 2 { yr - 1 } else { yr }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719468
     let era = if z >= 0 { z } else { z - 146096 } / 146097
     let doe = z - era * 146097
@@ -2933,68 +4787,753 @@ fn format_date(secs: i64, pat: str) -> str {
     let d = doy - (153 * mp + 2) / 5 + 1
     let mo = if mp < 10 { mp + 3 } else { mp - 9 }
     let yr = if mo <= 2 { y + 1 } else { y }
-    // Weekday: 1970-01-01 was a Thursday. 0 = Sunday.
-    let wd_raw = (days + 4) % 7
-    let wd = if wd_raw < 0 { wd_raw + 7 } else { wd_raw }
-    let month_short = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    let month_long = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
-    let day_short = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-    let day_long = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    (yr, mo, d)
+}
+
+// 0 = Sunday .. 6 = Saturday. 1970-01-01 was a Thursday.
+fn weekday_from_days(days: i64) -> i64 {
+    let wd = (days + 4) % 7
+    if wd < 0 { wd + 7 } else { wd }
+}
+
+fn iso_weekday_from_days(days: i64) -> i64 {
+    (weekday_from_days(days) + 6) % 7 + 1
+}
+
+fn weeks_in_iso_year(yr: i64) -> i64 {
+    let jan1_wd = iso_weekday_from_days(days_from_civil(yr, 1, 1))
+    if jan1_wd == 4 || (jan1_wd == 3 && is_leap_year(yr)) { 53 } else { 52 }
+}
+
+// (ISO year, ISO week, ISO weekday 1=Mon..7=Sun)
+fn iso_week_date(days: i64) -> (i64, i64, i64) {
+    let iwd = iso_weekday_from_days(days)
+    let thursday = days + (4 - iwd)
+    let iso_year = civil_from_days(thursday).0
+    let week = (thursday - days_from_civil(iso_year, 1, 1)) / 7 + 1
+    (iso_year, week, iwd)
+}
+
+// %U (first_wd = 0, Sunday) / %W (first_wd = 1, Monday) week
+// number: days before the first such weekday are week 0.
+fn week_number_u_w(days: i64, yr: i64, first_wd: i64) -> i64 {
+    let jan1 = days_from_civil(yr, 1, 1)
+    let offset = (first_wd - weekday_from_days(jan1) + 7) % 7
+    let first = jan1 + offset
+    if days < first { 0 } else { 1 + (days - first) / 7 }
+}
+
+fn doy_of_year(yr: i64, mo: i64, d: i64) -> i64 {
+    days_from_civil(yr, mo, d) - days_from_civil(yr, 1, 1) + 1
+}
+
+fn pad_num(n: i64, width: u64) -> str {
+    let digits = "${n}"
+    let out = "".clone()
+    loop {
+        if out.len() + digits.len() >= width { break }
+        out.push("0")
+    }
+    "${out}${digits}"
+}
+
+fn pad2(n: i64) -> str { pad_num(n, 2) }
+
+fn month_short_name(mo: i64) -> str {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    names[(mo - 1).to_u64()].clone()
+}
+
+fn month_long_name(mo: i64) -> str {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    names[(mo - 1).to_u64()].clone()
+}
+
+fn day_short_name(wd: i64) -> str {
+    let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    names[wd.to_u64()].clone()
+}
+
+fn day_long_name(wd: i64) -> str {
+    let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    names[wd.to_u64()].clone()
+}
+
+fn format_date(secs: i64, pat: str) -> Result<str, str> {
+    if secs > 253402300799 || secs < -62167219200 {
+        return .Err("date filter timestamp out of supported range".clone())
+    }
+    let days = if secs >= 0 { secs / 86400 } else { 0 - ((0 - secs + 86399) / 86400) }
+    let rem = secs - days * 86400
+    let hh = rem / 3600
+    let mm = (rem - hh * 3600) / 60
+    let ss = rem - hh * 3600 - mm * 60
+    let civil = civil_from_days(days)
+    let yr = civil.0
+    let mo = civil.1
+    let d = civil.2
+    let wd = weekday_from_days(days)
+    let iso = iso_week_date(days)
     let hour12_raw = hh % 12
     let hour12 = if hour12_raw == 0 { 12 } else { hour12_raw }
     let out = "".clone()
     let i: u64 = 0
     loop {
         if i >= pat.len() { break }
-        if pat.byte(i) == 37 && i + 1 < pat.len() {
-            let code = pat.byte(i + 1)
-            if code == 37 { out.push("%") }
-            else if code == 89 { out.push("${yr}") }
-            else if code == 121 { out.push(pad2(yr % 100)) }
-            else if code == 109 { out.push(pad2(mo)) }
-            else if code == 100 { out.push(pad2(d)) }
-            else if code == 101 { out.push("${d}") }
-            else if code == 72 { out.push(pad2(hh)) }
-            else if code == 73 { out.push(pad2(hour12)) }
-            else if code == 77 { out.push(pad2(mm)) }
-            else if code == 83 { out.push(pad2(ss)) }
-            else if code == 112 { out.push(if hh < 12 { "AM" } else { "PM" }) }
-            else if code == 98 || code == 104 { out.push(month_short[(mo - 1).to_u64()]) }
-            else if code == 66 { out.push(month_long[(mo - 1).to_u64()]) }
-            else if code == 97 { out.push(day_short[wd.to_u64()]) }
-            else if code == 65 { out.push(day_long[wd.to_u64()]) }
-            else if code == 106 { out.push("${doy_of_year(yr, mo, d)}") }
-            else {
-                // Unknown code: copy "%" plus the whole next
-                // character, never a byte slice inside it.
-                let decoded = decode_cp(pat, i + 1)
-                out.push(pat[i..i + 1 + decoded.1])
-                i = i + 1 + decoded.1
-                continue
-            }
-            i = i + 2
-        } else {
+        if pat.byte(i) != 37 {
             let decoded = decode_cp(pat, i)
             out.push(pat[i..i + decoded.1])
             i = i + decoded.1
+            continue
+        }
+        if i + 1 >= pat.len() {
+            return .Err("date format ends with a bare %".clone())
+        }
+        let code = pat.byte(i + 1)
+        i = i + 2
+        if code == 37 { out.push("%") }
+        else if code == 89 { out.push(pad_num(yr, 4)) }
+        else if code == 121 { out.push(pad2(yr % 100)) }
+        else if code == 67 { out.push(pad2(yr / 100)) }
+        else if code == 109 { out.push(pad2(mo)) }
+        else if code == 100 { out.push(pad2(d)) }
+        else if code == 101 { out.push("${d}") }
+        else if code == 72 { out.push(pad2(hh)) }
+        else if code == 107 { out.push(if hh < 10 { " ${hh}" } else { "${hh}" }) }
+        else if code == 73 { out.push(pad2(hour12)) }
+        else if code == 108 { out.push(if hour12 < 10 { " ${hour12}" } else { "${hour12}" }) }
+        else if code == 77 { out.push(pad2(mm)) }
+        else if code == 83 { out.push(pad2(ss)) }
+        else if code == 102 { out.push("000000") }
+        else if code == 112 { out.push(if hh < 12 { "AM" } else { "PM" }) }
+        else if code == 80 { out.push(if hh < 12 { "am" } else { "pm" }) }
+        else if code == 98 || code == 104 { out.push(month_short_name(mo)) }
+        else if code == 66 { out.push(month_long_name(mo)) }
+        else if code == 97 { out.push(day_short_name(wd)) }
+        else if code == 65 { out.push(day_long_name(wd)) }
+        else if code == 106 { out.push(pad_num(doy_of_year(yr, mo, d), 3)) }
+        else if code == 119 { out.push("${wd}") }
+        else if code == 117 { out.push("${iso.2}") }
+        else if code == 85 { out.push(pad2(week_number_u_w(days, yr, 0))) }
+        else if code == 87 { out.push(pad2(week_number_u_w(days, yr, 1))) }
+        else if code == 71 {
+            if iso.0 < 0 || iso.0 > 9999 {
+                return .Err("date format ISO year out of supported range".clone())
+            }
+            out.push(pad_num(iso.0, 4))
+        }
+        else if code == 103 { out.push(pad2(((iso.0 % 100) + 100) % 100)) }
+        else if code == 86 { out.push(pad2(iso.1)) }
+        else if code == 122 { out.push("+0000") }
+        else if code == 90 { out.push("UTC") }
+        else if code == 115 { out.push("${secs}") }
+        else if code == 70 { out.push("${pad_num(yr, 4)}-${pad2(mo)}-${pad2(d)}") }
+        else if code == 84 { out.push("${pad2(hh)}:${pad2(mm)}:${pad2(ss)}") }
+        else if code == 82 { out.push("${pad2(hh)}:${pad2(mm)}") }
+        else if code == 114 {
+            out.push("${pad2(hour12)}:${pad2(mm)}:${pad2(ss)} ${if hh < 12 { "AM" } else { "PM" }}")
+        }
+        else if code == 68 { out.push("${pad2(mo)}/${pad2(d)}/${pad2(yr % 100)}") }
+        else if code == 110 { out.push("\n") }
+        else if code == 116 { out.push("\t") }
+        else {
+            return .Err("date format has an unknown directive".clone())
         }
     }
-    out
+    .Ok(out)
 }
 
-fn doy_of_year(yr: i64, mo: i64, d: i64) -> i64 {
-    let leap = (yr % 4 == 0 && yr % 100 != 0) || yr % 400 == 0
-    let lengths = [31i64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    let total: i64 = 0
-    let i: i64 = 1
+// Expand composite directives and reject unknown ones before
+// parsing, so the parser proper sees only primitive fields.
+fn expand_date_pattern(pat: str) -> Result<str, str> {
+    let out = "".clone()
+    let i: u64 = 0
     loop {
-        if i >= mo { break }
-        total = total + lengths[(i - 1).to_u64()]
-        if i == 2 && leap { total = total + 1 }
+        if i >= pat.len() { break }
+        if pat.byte(i) != 37 {
+            let decoded = decode_cp(pat, i)
+            out.push(pat[i..i + decoded.1])
+            i = i + decoded.1
+            continue
+        }
+        if i + 1 >= pat.len() {
+            return .Err("date format ends with a bare %".clone())
+        }
+        let code = pat.byte(i + 1)
+        i = i + 2
+        if code == 70 { out.push("%Y-%m-%d") }
+        else if code == 84 { out.push("%H:%M:%S") }
+        else if code == 82 { out.push("%H:%M") }
+        else if code == 114 { out.push("%I:%M:%S %p") }
+        else if code == 68 { out.push("%m/%d/%y") }
+        else if code == 110 { out.push("\n") }
+        else if code == 116 { out.push("\t") }
+        else if code == 37 || code == 89 || code == 121 || code == 67 ||
+            code == 109 || code == 100 || code == 101 || code == 72 ||
+            code == 107 || code == 73 || code == 108 || code == 77 ||
+            code == 83 || code == 102 || code == 112 || code == 80 ||
+            code == 98 || code == 104 || code == 66 || code == 97 ||
+            code == 65 || code == 106 || code == 119 || code == 117 ||
+            code == 85 || code == 87 || code == 71 || code == 103 ||
+            code == 86 || code == 122 || code == 90 || code == 115 {
+            out.push("%")
+            out.push(byte_str(code))
+        } else {
+            return .Err("date format has an unknown directive".clone())
+        }
+    }
+    .Ok(out)
+}
+
+fn parse_fixed_digits(input: str, pos: u64, width: u64) -> Result<(i64, u64), str> {
+    if pos + width > input.len() {
+        return .Err("dateparse input ends inside a numeric field".clone())
+    }
+    let value: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= width { break }
+        let b = input.byte(pos + i)
+        if b < 48 || b > 57 {
+            return .Err("dateparse expected a digit in a numeric field".clone())
+        }
+        value = value * 10 + (b.to_i64() - 48)
         i = i + 1
     }
-    total + d
+    .Ok((value, pos + width))
 }
+
+// %e/%k/%l input: optional leading space, then 1-2 digits.
+fn parse_space_digits(input: str, pos: u64) -> Result<(i64, u64), str> {
+    let start = if pos < input.len() && input.byte(pos) == 32 { pos + 1 } else { pos }
+    if start >= input.len() || input.byte(start) < 48 || input.byte(start) > 57 {
+        return .Err("dateparse expected a digit in a numeric field".clone())
+    }
+    let value = input.byte(start).to_i64() - 48
+    let end = start + 1
+    if end < input.len() && input.byte(end) >= 48 && input.byte(end) <= 57 {
+        value = value * 10 + (input.byte(end).to_i64() - 48)
+        end = end + 1
+    }
+    .Ok((value, end))
+}
+
+fn ascii_name_at(input: str, pos: u64, name: str) -> bool {
+    if pos + name.len() > input.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { return true }
+        let a = input.byte(pos + i)
+        let b = name.byte(i)
+        let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if la != lb { return false }
+        i = i + 1
+    }
+}
+
+// Month name (long or short), ASCII case-insensitive, exact
+// spelling. Returns (month 1-12, new pos).
+fn parse_month_name(input: str, pos: u64, long: bool) -> Result<(i64, u64), str> {
+    let mo: i64 = 1
+    loop {
+        if mo > 12 { break }
+        let name = if long { month_long_name(mo) } else { month_short_name(mo) }
+        if ascii_name_at(input, pos, name) {
+            return .Ok((mo, pos + name.len()))
+        }
+        mo = mo + 1
+    }
+    .Err("dateparse expected an English month name".clone())
+}
+
+fn parse_day_name(input: str, pos: u64, long: bool) -> Result<(i64, u64), str> {
+    let wd: i64 = 0
+    loop {
+        if wd > 6 { break }
+        let name = if long { day_long_name(wd) } else { day_short_name(wd) }
+        if ascii_name_at(input, pos, name) {
+            return .Ok((wd, pos + name.len()))
+        }
+        wd = wd + 1
+    }
+    .Err("dateparse expected an English weekday name".clone())
+}
+
+// Record a field; a repeated field must agree exactly.
+// Returns -2 on disagreement (fields are never negative here).
+fn date_field(current: i64, value: i64) -> i64 {
+    if current != -1 && current != value { return -2 }
+    value
+}
+
+fn pivot_year(y2: i64) -> i64 {
+    if y2 >= 69 { 1900 + y2 } else { 2000 + y2 }
+}
+
+fn parse_date(input: str, pat: str) -> Result<i64, str> {
+    let expanded_r = expand_date_pattern(pat)
+    if expanded_r is .Err(msg) { return .Err(msg.clone()) }
+    let pattern = match expanded_r { .Ok(p) => p, .Err(_) => "".clone() }
+    if pattern.is_empty() {
+        return .Err("dateparse format is empty".clone())
+    }
+    // Field state; -1 = not seen.
+    let year: i64 = -1
+    let century: i64 = -1
+    let year2: i64 = -1
+    let month: i64 = -1
+    let day: i64 = -1
+    let yday: i64 = -1
+    let hour24: i64 = -1
+    let hour12: i64 = -1
+    let minute: i64 = -1
+    let second: i64 = -1
+    let ampm: i64 = -1
+    let weekday: i64 = -1
+    let iso_year: i64 = -1
+    let iso_year2: i64 = -1
+    let iso_week: i64 = -1
+    let week_u: i64 = -1
+    let week_w: i64 = -1
+    let offset: i64 = 0
+    let offset_seen = false
+    let epoch: i64 = 0
+    let epoch_seen = false
+    let any_field = false
+    let pos: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= pattern.len() { break }
+        if pattern.byte(i) != 37 {
+            let decoded = decode_cp(pattern, i)
+            let lit = pattern[i..i + decoded.1]
+            if pos + decoded.1 > input.len() ||
+                input[pos..pos + decoded.1] != lit {
+                return .Err("dateparse input does not match the format".clone())
+            }
+            pos = pos + decoded.1
+            i = i + decoded.1
+            continue
+        }
+        let code = pattern.byte(i + 1)
+        i = i + 2
+        if code == 37 {
+            if pos >= input.len() || input.byte(pos) != 37 {
+                return .Err("dateparse input does not match the format".clone())
+            }
+            pos = pos + 1
+            continue
+        }
+        any_field = true
+        // Numeric fields share one path; names and zone are below.
+        let width: u64 = 0
+        let space_num = false
+        if code == 89 || code == 71 { width = 4 }
+        else if code == 106 { width = 3 }
+        else if code == 102 { width = 6 }
+        else if code == 101 || code == 107 || code == 108 { space_num = true }
+        else if code == 119 || code == 117 { width = 1 }
+        else if code == 121 || code == 67 || code == 109 || code == 100 ||
+            code == 72 || code == 73 || code == 77 || code == 83 ||
+            code == 85 || code == 87 || code == 103 || code == 86 { width = 2 }
+        if width > 0 || space_num {
+            let parsed = if space_num {
+                parse_space_digits(input, pos)
+            } else {
+                parse_fixed_digits(input, pos, width)
+            }
+            if parsed is .Err(msg) { return .Err(msg.clone()) }
+            let pair = match parsed { .Ok(p) => p, .Err(_) => (0i64, pos) }
+            let value = pair.0
+            pos = pair.1
+            let next: i64 = -1
+            if code == 89 {
+                next = date_field(year, value)
+                year = next
+            } else if code == 121 {
+                next = date_field(year2, value)
+                year2 = next
+            } else if code == 67 {
+                next = date_field(century, value)
+                century = next
+            } else if code == 109 {
+                next = date_field(month, value)
+                month = next
+            } else if code == 100 || code == 101 {
+                next = date_field(day, value)
+                day = next
+            } else if code == 106 {
+                next = date_field(yday, value)
+                yday = next
+            } else if code == 72 || code == 107 {
+                next = date_field(hour24, value)
+                hour24 = next
+            } else if code == 73 || code == 108 {
+                next = date_field(hour12, value)
+                hour12 = next
+            } else if code == 77 {
+                next = date_field(minute, value)
+                minute = next
+            } else if code == 83 {
+                next = date_field(second, value)
+                second = next
+            } else if code == 102 {
+                if value != 0 {
+                    return .Err("dateparse sub-second field must be zero".clone())
+                }
+            } else if code == 119 {
+                if value > 6 { return .Err("dateparse weekday out of range".clone()) }
+                next = date_field(weekday, value)
+                weekday = next
+            } else if code == 117 {
+                if value < 1 || value > 7 { return .Err("dateparse ISO weekday out of range".clone()) }
+                next = date_field(weekday, value % 7)
+                weekday = next
+            } else if code == 85 {
+                next = date_field(week_u, value)
+                week_u = next
+            } else if code == 87 {
+                next = date_field(week_w, value)
+                week_w = next
+            } else if code == 71 {
+                next = date_field(iso_year, value)
+                iso_year = next
+            } else if code == 103 {
+                next = date_field(iso_year2, value)
+                iso_year2 = next
+            } else if code == 86 {
+                next = date_field(iso_week, value)
+                iso_week = next
+            }
+            if next == -2 {
+                return .Err("dateparse fields disagree".clone())
+            }
+            continue
+        }
+        if code == 98 || code == 104 || code == 66 {
+            let parsed = parse_month_name(input, pos, code == 66)
+            if parsed is .Err(msg) { return .Err(msg.clone()) }
+            let pair = match parsed { .Ok(p) => p, .Err(_) => (0i64, pos) }
+            let next = date_field(month, pair.0)
+            if next == -2 { return .Err("dateparse fields disagree on month".clone()) }
+            month = next
+            pos = pair.1
+            continue
+        }
+        if code == 97 || code == 65 {
+            let parsed = parse_day_name(input, pos, code == 65)
+            if parsed is .Err(msg) { return .Err(msg.clone()) }
+            let pair = match parsed { .Ok(p) => p, .Err(_) => (0i64, pos) }
+            let next = date_field(weekday, pair.0)
+            if next == -2 { return .Err("dateparse fields disagree on weekday".clone()) }
+            weekday = next
+            pos = pair.1
+            continue
+        }
+        if code == 112 || code == 80 {
+            let want_upper = code == 112
+            let is_am = ascii_name_at(input, pos, if want_upper { "AM" } else { "am" })
+            let is_pm = ascii_name_at(input, pos, if want_upper { "PM" } else { "pm" })
+            // ascii_name_at folds case; enforce the exact case here.
+            let exact = pos + 2 <= input.len() &&
+                ((want_upper && input.byte(pos) >= 65 && input.byte(pos) <= 90) ||
+                 (!want_upper && input.byte(pos) >= 97 && input.byte(pos) <= 122))
+            if (!is_am && !is_pm) || !exact {
+                return .Err("dateparse expected AM or PM".clone())
+            }
+            let next = date_field(ampm, if is_pm { 1 } else { 0 })
+            if next == -2 { return .Err("dateparse fields disagree on AM/PM".clone()) }
+            ampm = next
+            pos = pos + 2
+            continue
+        }
+        if code == 122 {
+            let value: i64 = 0
+            if pos < input.len() && input.byte(pos) == 90 {
+                pos = pos + 1
+            } else {
+                if pos >= input.len() ||
+                    (input.byte(pos) != 43 && input.byte(pos) != 45) {
+                    return .Err("dateparse expected a UTC offset".clone())
+                }
+                let sign: i64 = if input.byte(pos) == 45 { -1 } else { 1 }
+                let hh_r = parse_fixed_digits(input, pos + 1, 2)
+                if hh_r is .Err(msg) { return .Err(msg.clone()) }
+                let hh_pair = match hh_r { .Ok(p) => p, .Err(_) => (0i64, pos) }
+                let after_hh = hh_pair.1
+                let mm_start = if after_hh < input.len() &&
+                    input.byte(after_hh) == 58 { after_hh + 1 } else { after_hh }
+                let mm_r = parse_fixed_digits(input, mm_start, 2)
+                if mm_r is .Err(msg) { return .Err(msg.clone()) }
+                let mm_pair = match mm_r { .Ok(p) => p, .Err(_) => (0i64, pos) }
+                if hh_pair.0 > 14 || mm_pair.0 > 59 ||
+                    (hh_pair.0 == 14 && mm_pair.0 != 0) ||
+                    (sign < 0 && hh_pair.0 == 12 && mm_pair.0 != 0) ||
+                    (sign < 0 && hh_pair.0 > 12) {
+                    return .Err("dateparse UTC offset out of range".clone())
+                }
+                value = sign * (hh_pair.0 * 3600 + mm_pair.0 * 60)
+                pos = mm_pair.1
+            }
+            if offset_seen && offset != value {
+                return .Err("dateparse fields disagree on UTC offset".clone())
+            }
+            offset = value
+            offset_seen = true
+            continue
+        }
+        if code == 90 {
+            if ascii_name_at(input, pos, "UTC") {
+                pos = pos + 3
+            } else if ascii_name_at(input, pos, "GMT") {
+                pos = pos + 3
+            } else {
+                return .Err("dateparse only UTC/GMT zone names are accepted".clone())
+            }
+            if offset_seen && offset != 0 {
+                return .Err("dateparse fields disagree on UTC offset".clone())
+            }
+            offset = 0
+            offset_seen = true
+            continue
+        }
+        if code == 115 {
+            let neg = false
+            if pos < input.len() && input.byte(pos) == 45 {
+                neg = true
+                pos = pos + 1
+            }
+            if pos >= input.len() || input.byte(pos) < 48 || input.byte(pos) > 57 {
+                return .Err("dateparse expected unix seconds".clone())
+            }
+            let value: i64 = 0
+            loop {
+                if pos >= input.len() || input.byte(pos) < 48 || input.byte(pos) > 57 { break }
+                value = value * 10 + (input.byte(pos).to_i64() - 48)
+                if value > 253402300799 {
+                    return .Err("dateparse timestamp out of supported range".clone())
+                }
+                pos = pos + 1
+            }
+            let signed = if neg { 0 - value } else { value }
+            if signed < -62167219200 {
+                return .Err("dateparse timestamp out of supported range".clone())
+            }
+            if epoch_seen && epoch != signed {
+                return .Err("dateparse fields disagree on timestamp".clone())
+            }
+            epoch = signed
+            epoch_seen = true
+            continue
+        }
+        return .Err("date format has an unknown directive".clone())
+    }
+    if pos != input.len() {
+        return .Err("dateparse trailing input after the date".clone())
+    }
+    if !any_field {
+        return .Err("dateparse format has no date fields".clone())
+    }
+    // Range-check the scalar fields before resolving the date.
+    if month != -1 && (month < 1 || month > 12) {
+        return .Err("dateparse month out of range".clone())
+    }
+    if day != -1 && (day < 1 || day > 31) {
+        return .Err("dateparse day out of range".clone())
+    }
+    if hour24 != -1 && hour24 > 23 {
+        return .Err("dateparse hour out of range".clone())
+    }
+    if hour12 != -1 && (hour12 < 1 || hour12 > 12) {
+        return .Err("dateparse 12-hour clock hour out of range".clone())
+    }
+    if minute != -1 && minute > 59 {
+        return .Err("dateparse minute out of range".clone())
+    }
+    if second != -1 && second > 59 {
+        return .Err("dateparse second out of range (leap seconds are not accepted)".clone())
+    }
+    if week_u != -1 && week_u > 53 {
+        return .Err("dateparse week out of range".clone())
+    }
+    if week_w != -1 && week_w > 53 {
+        return .Err("dateparse week out of range".clone())
+    }
+    // Time of day.
+    let hour: i64 = 0
+    if hour12 != -1 {
+        if ampm == -1 {
+            return .Err("dateparse 12-hour time needs AM/PM".clone())
+        }
+        hour = hour12 % 12 + ampm * 12
+        if hour24 != -1 && hour24 != hour {
+            return .Err("dateparse fields disagree on hour".clone())
+        }
+    } else if ampm != -1 {
+        return .Err("dateparse AM/PM without a 12-hour clock hour".clone())
+    } else if hour24 != -1 {
+        hour = hour24
+    }
+    let time_secs = hour * 3600 +
+        (if minute == -1 { 0 } else { minute }) * 60 +
+        (if second == -1 { 0 } else { second })
+    let has_date_fields = year != -1 || century != -1 || year2 != -1 ||
+        month != -1 || day != -1 || yday != -1 || weekday != -1 ||
+        iso_year != -1 || iso_year2 != -1 || iso_week != -1 ||
+        week_u != -1 || week_w != -1
+    if epoch_seen && !has_date_fields {
+        // Time fields, if present, must match the epoch's UTC time.
+        let rem = epoch - (if epoch >= 0 { epoch / 86400 } else { 0 - ((0 - epoch + 86399) / 86400) }) * 86400
+        if (hour24 != -1 || hour12 != -1 || minute != -1 || second != -1) &&
+            rem != time_secs {
+            return .Err("dateparse fields disagree on time of day".clone())
+        }
+        if offset_seen && offset != 0 {
+            return .Err("dateparse UTC offset without a local date is ambiguous".clone())
+        }
+        return .Ok(epoch)
+    }
+    if !has_date_fields {
+        return .Err("dateparse format does not determine a date".clone())
+    }
+    // Resolve the calendar day.
+    let days: i64 = 0
+    let days_set = false
+    if iso_year != -1 || iso_year2 != -1 || iso_week != -1 {
+        if year != -1 || century != -1 || year2 != -1 || month != -1 ||
+            day != -1 || yday != -1 || week_u != -1 || week_w != -1 {
+            return .Err("dateparse ISO week fields cannot mix with calendar fields".clone())
+        }
+        if iso_week == -1 || weekday == -1 ||
+            (iso_year == -1 && iso_year2 == -1) {
+            return .Err("dateparse ISO date needs year, week, and weekday".clone())
+        }
+        let iy = if iso_year != -1 { iso_year } else { pivot_year(iso_year2) }
+        if iso_year != -1 && iso_year2 != -1 && pivot_year(iso_year2) != iso_year &&
+            iso_year % 100 != iso_year2 {
+            return .Err("dateparse fields disagree on ISO year".clone())
+        }
+        if iso_week < 1 || iso_week > weeks_in_iso_year(iy) {
+            return .Err("dateparse ISO week out of range for its year".clone())
+        }
+        let jan4 = days_from_civil(iy, 1, 4)
+        let monday = jan4 - (iso_weekday_from_days(jan4) - 1)
+        days = monday + (iso_week - 1) * 7 + (weekday + 6) % 7
+        days_set = true
+    } else {
+        let yr: i64 = -1
+        if year != -1 {
+            yr = year
+            if century != -1 && yr / 100 != century {
+                return .Err("dateparse fields disagree on century".clone())
+            }
+            if year2 != -1 && yr % 100 != year2 {
+                return .Err("dateparse fields disagree on year".clone())
+            }
+        } else if century != -1 && year2 != -1 {
+            yr = century * 100 + year2
+        } else if year2 != -1 {
+            yr = pivot_year(year2)
+        } else {
+            return .Err("dateparse format does not determine a year".clone())
+        }
+        if month != -1 && day != -1 {
+            if day > days_in_month(yr, month) {
+                return .Err("dateparse day does not exist in that month".clone())
+            }
+            days = days_from_civil(yr, month, day)
+            days_set = true
+        }
+        if yday != -1 {
+            let year_len = if is_leap_year(yr) { 366 } else { 365 }
+            if yday < 1 || yday > year_len {
+                return .Err("dateparse day of year out of range".clone())
+            }
+            let candidate = days_from_civil(yr, 1, 1) + yday - 1
+            if days_set && days != candidate {
+                return .Err("dateparse fields disagree on the date".clone())
+            }
+            days = candidate
+            days_set = true
+        }
+        if week_u != -1 || week_w != -1 {
+            if weekday == -1 {
+                return .Err("dateparse week number needs a weekday".clone())
+            }
+            let jan1 = days_from_civil(yr, 1, 1)
+            if week_u != -1 {
+                let first_sunday = jan1 + (0 - weekday_from_days(jan1) + 7) % 7
+                let candidate = if week_u == 0 {
+                    jan1 + (weekday - weekday_from_days(jan1) + 7) % 7
+                } else {
+                    first_sunday + (week_u - 1) * 7 + weekday
+                }
+                if week_u == 0 && candidate >= first_sunday {
+                    return .Err("dateparse week 0 does not contain that weekday".clone())
+                }
+                if civil_from_days(candidate).0 != yr {
+                    return .Err("dateparse week date falls outside its year".clone())
+                }
+                if days_set && days != candidate {
+                    return .Err("dateparse fields disagree on the date".clone())
+                }
+                days = candidate
+                days_set = true
+            }
+            if week_w != -1 {
+                let first_monday = jan1 + (1 - weekday_from_days(jan1) + 7) % 7
+                let within = (weekday + 6) % 7
+                let candidate = if week_w == 0 {
+                    jan1 + (within - (weekday_from_days(jan1) + 6) % 7 + 7) % 7
+                } else {
+                    first_monday + (week_w - 1) * 7 + within
+                }
+                if week_w == 0 && candidate >= first_monday {
+                    return .Err("dateparse week 0 does not contain that weekday".clone())
+                }
+                if civil_from_days(candidate).0 != yr {
+                    return .Err("dateparse week date falls outside its year".clone())
+                }
+                if days_set && days != candidate {
+                    return .Err("dateparse fields disagree on the date".clone())
+                }
+                days = candidate
+                days_set = true
+            }
+        }
+        if !days_set {
+            return .Err("dateparse format does not determine a date".clone())
+        }
+        // Partial calendar fields must match the resolved date.
+        let civil = civil_from_days(days)
+        if civil.0 != yr {
+            return .Err("dateparse date falls outside its year".clone())
+        }
+        if month != -1 && civil.1 != month {
+            return .Err("dateparse fields disagree on month".clone())
+        }
+        if day != -1 && civil.2 != day {
+            return .Err("dateparse fields disagree on day".clone())
+        }
+    }
+    if weekday != -1 && weekday_from_days(days) != weekday {
+        return .Err("dateparse weekday does not match the date".clone())
+    }
+    let civil = civil_from_days(days)
+    if civil.0 < 0 || civil.0 > 9999 {
+        return .Err("dateparse date out of supported range".clone())
+    }
+    let secs = days * 86400 + time_secs - offset
+    if secs > 253402300799 || secs < -62167219200 {
+        return .Err("dateparse timestamp out of supported range".clone())
+    }
+    if epoch_seen && epoch != secs {
+        return .Err("dateparse fields disagree on timestamp".clone())
+    }
+    .Ok(secs)
+}
+
 
 // ---------- expression parsing (once, at compile time) ----------
 
@@ -3375,19 +5914,20 @@ fn expr_filter(mut p: ExprParser) -> Filter {
 
 // (min, max) argument counts per filter; .None for an unknown name.
 fn filter_arity(name: str) -> Option<(u64, u64)> {
-    if name == "join" || name == "date" || name == "number" {
+    if name == "join" || name == "date" || name == "dateparse" ||
+        name == "number" || name == "upper" || name == "lower" ||
+        name == "capitalize" || name == "title" || name == "slugify" {
         return .Some((0, 1))
     }
     if name == "default" || name == "d" { return .Some((0, 2)) }
     if name == "truncate" { return .Some((0, 2)) }
     if name == "replace" { return .Some((2, 2)) }
     if name == "raw" || name == "safe" || name == "escape" || name == "e" ||
-        name == "upper" || name == "lower" || name == "capitalize" ||
-        name == "title" || name == "trim" || name == "length" ||
+        name == "trim" || name == "length" ||
         name == "len" || name == "count" || name == "urlencode" || name == "url" ||
         name == "attr" || name == "js" || name == "css" || name == "cssident" || name == "cssurl" ||
         name == "srcdoc" || name == "urlsegment" || name == "query" ||
-        name == "json" || name == "tojson" || name == "slugify" ||
+        name == "json" || name == "tojson" ||
         name == "first" || name == "last" || name == "reverse" ||
         name == "abs" || name == "int" || name == "float" ||
         name == "string" || name == "list" || name == "sort" ||
@@ -3401,10 +5941,10 @@ fn filter_arity(name: str) -> Option<(u64, u64)> {
 fn filter_by_name(name: str, args: Vec<Expr>) -> Option<Filter> {
     if name == "raw" || name == "safe" { return .Some(.Raw) }
     if name == "escape" || name == "e" { return .Some(.Escape) }
-    if name == "upper" { return .Some(.Upper) }
-    if name == "lower" { return .Some(.Lower) }
-    if name == "capitalize" { return .Some(.Capitalize) }
-    if name == "title" { return .Some(.Title) }
+    if name == "upper" { return .Some(.Upper(args.clone())) }
+    if name == "lower" { return .Some(.Lower(args.clone())) }
+    if name == "capitalize" { return .Some(.Capitalize(args.clone())) }
+    if name == "title" { return .Some(.Title(args.clone())) }
     if name == "trim" { return .Some(.Trim) }
     if name == "length" || name == "len" || name == "count" { return .Some(.Length) }
     if name == "urlencode" { return .Some(.UrlEncode) }
@@ -3417,13 +5957,14 @@ fn filter_by_name(name: str, args: Vec<Expr>) -> Option<Filter> {
     if name == "srcdoc" { return .Some(.Srcdoc) }
     if name == "urlsegment" || name == "query" { return .Some(.UrlEncode) }
     if name == "json" || name == "tojson" { return .Some(.Json) }
-    if name == "slugify" { return .Some(.Slugify) }
+    if name == "slugify" { return .Some(.Slugify(args.clone())) }
     if name == "first" { return .Some(.First) }
     if name == "last" { return .Some(.Last) }
     if name == "reverse" { return .Some(.Reverse) }
     if name == "default" || name == "d" { return .Some(.Default(args.clone())) }
     if name == "join" { return .Some(.Join(args.clone())) }
     if name == "date" { return .Some(.Date(args.clone())) }
+    if name == "dateparse" { return .Some(.DateParse(args.clone())) }
     if name == "truncate" { return .Some(.Truncate(args.clone())) }
     if name == "number" { return .Some(.Number(args.clone())) }
     if name == "replace" { return .Some(.Replace(args.clone())) }
@@ -4543,7 +7084,7 @@ fn write_contextual(mut out: std.bytes.Bytes, v: Value, raw: bool, ctx_code: u64
     }
     if ctx_code == 7 || ctx_code == 8 || ctx_code == 25 ||
         ctx_code == 26 || ctx_code == 27 || ctx_code == 28 {
-        let lower = case_map(d, false)
+        let lower = ascii_case_map(d, false)
         if valid_name_literal(d) && !dangerous_name(ctx_code, lower) {
             out.push_str(d)
         } else if valid_name_literal(d) {
@@ -6727,7 +9268,7 @@ fn proven_url_component(st: HtmlState) -> bool {
             }
             return false
         }
-        let scheme = case_map(p[0..colon].clone(), false)
+        let scheme = ascii_case_map(p[0..colon].clone(), false)
         if scheme == "mailto" && (rest.contains("?") || rest.contains("#")) {
             return true
         }
@@ -7178,7 +9719,7 @@ fn css_tail_probe(tail: str, in_attr: bool) -> str {
     let decoded = if in_attr {
         assembly_decoded(tail)
     } else {
-        strip_tab_newline(case_map(tail, false))
+        strip_tab_newline(ascii_case_map(tail, false))
     }
     let unescaped = css_escape_decode(decoded)
     let buf = std.bytes.Bytes.with_capacity(unescaped.len())
@@ -7307,7 +9848,7 @@ fn url_suffix_flags(text: str, base: u64) -> (bool, bool, bool) {
     // the URL parser. A style element is rawtext, so no
     // character references are decoded there.
     let decoded = if base == 23 {
-        css_escape_decode(strip_tab_newline(case_map(suffix.clone(), false)))
+        css_escape_decode(strip_tab_newline(ascii_case_map(suffix.clone(), false)))
     } else if base == 29 || base == 31 {
         css_escape_decode(assembly_decoded(suffix.clone()))
     } else {
@@ -7352,7 +9893,7 @@ fn url_pending_info(base: u64, last: u64, st: HtmlState) -> (bool, u64, bool, bo
     for one in states_of(st) {
         if html_context_one(one).0 != base { continue }
         let prefix = one.value_prefix.clone()
-        let lower_prefix = case_map(prefix.clone(), false)
+        let lower_prefix = ascii_case_map(prefix.clone(), false)
         if base == 10 || base == 11 {
             if assembly_prefix_is_slash(prefix.clone()) { slash_risk = 2 }
             if one.value_outputs > 0 && prefix.is_empty() { slash_risk = 2 }

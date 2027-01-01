@@ -16,9 +16,8 @@ security audit of your own code.
 
 **Do not open a public issue for a security vulnerability.**
 
-Report it privately through GitHub private vulnerability reporting
-for this repository:
-<https://github.com/0xLulzSec/bloodstack-template/security/advisories/new>
+Report it privately by email to
+<anonymous@rebirth666.com>.
 
 A useful report includes:
 

@@ -1807,9 +1807,11 @@ test "audit utf8 slicing format_date and tag scan" {
     let c = xss_ctx()
     c.insert("ts", int(0))
     c.insert("word", text("café"))
-    // Non-ASCII format text and an unknown %-code with a multibyte
-    // code character must not slice inside a character.
-    assert ok(render("{{ ts | date(\"%é café %Y 😀\") }}", c)) == "%é café 1970 😀"
+    // Non-ASCII format text must not slice inside a character;
+    // an unknown %-code is a strict-format error, never copied
+    // through (qc3 date strictness).
+    assert ok(render("{{ ts | date(\"café %Y 😀\") }}", c)) == "café 1970 😀"
+    assert render("{{ ts | date(\"%é café %Y 😀\") }}", c) is .Err(_)
     assert ok(render("café {{ word }} 😀", c)) == "café café 😀"
     assert ok(render("{% for x in [\"café\"] %}{{ x }}{% endfor %}", c)) == "café"
 }
@@ -2630,4 +2632,168 @@ test "qc2 utf8 decoder validates and multibyte survives" {
     let out = ok(render("{{ s | truncate(10) }}", c))
     assert !out.contains("&#xD800;")
     assert !out.contains("&#x110000;")
+}
+
+test "qc3 unicode case full mappings beyond four scripts" {
+    let c = ctx()
+    // Multi-character mappings: ß -> SS, ligatures, ŉ, ΐ, և.
+    c.insert("x", text("straße ß ﬀ ﬃ ſ ŉ ΐ և"))
+    assert ok(render("{{ x | upper }}", c)) == "STRASSE SS FF FFI S ʼN Ϊ́ ԵՒ"
+    // İ lowers to i + combining dot above, never bare i by default.
+    c.insert("x", text("İ I ẞ ǅ ǲ"))
+    assert ok(render("{{ x | lower }}", c)) == "i\u{307} i ß ǆ ǳ"
+    // Final sigma is context-sensitive.
+    c.insert("x", text("ΟΔΟΣ ΟΔΟΣΑ Σ ΑΣ."))
+    assert ok(render("{{ x | lower }}", c)) == "οδος οδοσα σ ας."
+    // Armenian, Georgian (Mtavruli), Cherokee, Deseret, Osage,
+    // fullwidth and circled letters all case-map.
+    c.insert("x", text("աԲգ აბგ ᏸᏹ 𐐨𐐰 ꮎꮟ ＡｂＣ Ⓐⓑ"))
+    assert ok(render("{{ x | upper }}", c)) == "ԱԲԳ ᲐᲑᲒ ᏰᏱ 𐐀𐐈 ᎾᏏ ＡＢＣ ⒶⒷ"
+    c.insert("x", text("ԱԲԳ ᲐᲑ ᏰᏱ 𐐀𐐈 ＡＢＣ ⒶⒷ"))
+    assert ok(render("{{ x | lower }}", c)) == "աբգ აბ ᏸᏹ 𐐨𐐰 ａｂｃ ⓐⓑ"
+    // Entities in safe markup stay verbatim while text expands.
+    c.insert("x", safe("&lt;ß&gt;"))
+    assert ok(render("{{ x | upper }}", c)) == "&lt;SS&gt;"
+}
+
+test "qc3 case locale tr az lt and bad locale fails closed" {
+    let c = ctx()
+    c.insert("x", text("istanbul I İ ı"))
+    assert ok(render("{{ x | upper(\"tr\") }}", c)) == "İSTANBUL I İ I"
+    assert ok(render("{{ x | lower(\"tr\") }}", c)) == "istanbul ı i ı"
+    assert ok(render("{{ x | lower(\"az-AZ\") }}", c)) == "istanbul ı i ı"
+    assert ok(render("{{ x | upper }}", c)) == "ISTANBUL I İ I"
+    c.insert("x", text("istanbul"))
+    assert ok(render("{{ x | capitalize(\"tr\") }}", c)) == "İstanbul"
+    assert ok(render("{{ x | title(\"tr\") }}", c)) == "İstanbul"
+    // Lithuanian: dot above survives lowering under an accent and
+    // is dropped when uppercasing i + U+0307.
+    c.insert("x", text("Ì Í Ĩ"))
+    assert ok(render("{{ x | lower(\"lt\") }}", c)) == "i\u{307}\u{300} i\u{307}\u{301} i\u{307}\u{303}"
+    c.insert("x", text("i\u{307} j\u{307}"))
+    assert ok(render("{{ x | upper(\"lt\") }}", c)) == "I J"
+    assert ok(render("{{ x | upper }}", c)) == "I\u{307} J\u{307}"
+    // Malformed or non-string locales are errors, not defaults.
+    assert render("{{ x | upper(\"tr_TR!\") }}", c) is .Err(_)
+    assert render("{{ x | upper(\"-tr\") }}", c) is .Err(_)
+    assert render("{{ x | upper(\"t\") }}", c) is .Err(_)
+    assert render("{{ x | upper(1) }}", c) is .Err(_)
+    assert render("{{ x | upper(\"tr\", \"az\") }}", c) is .Err(_)
+    assert render("{% filter upper(1) %}hi{% endfilter %}", c) is .Err(_)
+}
+
+test "qc3 title capitalize digraph and sigma" {
+    let c = ctx()
+    c.insert("x", text("ǆenana ßeta ﬀoo ǳungla"))
+    assert ok(render("{{ x | title }}", c)) == "ǅenana Sseta Ffoo ǲungla"
+    c.insert("x", text("ßABC"))
+    assert ok(render("{{ x | capitalize }}", c)) == "Ssabc"
+    c.insert("x", text("ﬀOO"))
+    assert ok(render("{{ x | capitalize }}", c)) == "Ffoo"
+    c.insert("x", text("ΑΣ"))
+    assert ok(render("{{ x | capitalize }}", c)) == "Ας"
+    c.insert("x", text("ΟΔΟΣ"))
+    assert ok(render("{{ x | title }}", c)) == "Οδος"
+    c.insert("x", text("don't 123abc halo-dunia"))
+    assert ok(render("{{ x | title }}", c)) == "Don&#39;t 123Abc Halo-Dunia"
+}
+
+test "qc3 slugify transliterates beyond latin-1" {
+    let c = ctx()
+    c.insert("x", text("Crème brûlée Straße Æsop Œuvre"))
+    assert ok(render("{{ x | slugify }}", c)) == "creme-brulee-strasse-aesop-oeuvre"
+    c.insert("x", text("Łódź Řeporyjské náměstí"))
+    assert ok(render("{{ x | slugify }}", c)) == "lodz-reporyjske-namesti"
+    c.insert("x", text("Αθήνα Москва Київ"))
+    assert ok(render("{{ x | slugify }}", c)) == "athina-moskva-kiyiv"
+    c.insert("x", text("İstanbul"))
+    assert ok(render("{{ x | slugify }}", c)) == "istanbul"
+    assert ok(render("{{ x | slugify(\"tr\") }}", c)) == "istanbul"
+    c.insert("x", text("e\u{301}clair"))
+    assert ok(render("{{ x | slugify }}", c)) == "eclair"
+    assert render("{{ x | slugify(\"!!\") }}", c) is .Err(_)
+}
+
+test "qc3 date format strict directives" {
+    let c = ctx()
+    c.insert("ts", int(1709164800))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d %a %j U=%U W=%W %G-W%V-%u %C %z %Z\") }}", c)) ==
+        "2024-02-29 Thu 060 U=08 W=09 2024-W09-4 20 +0000 UTC"
+    assert ok(render("{{ ts | date(\"%F %T %R %r %D %s %f %P\") }}", c)) ==
+        "2024-02-29 00:00:00 00:00 12:00:00 AM 02/29/24 1709164800 000000 am"
+    c.insert("ts", int(0))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d\") }}", c)) == "1970-01-01"
+    c.insert("ts", int(-62135596800))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d\") }}", c)) == "0001-01-01"
+    c.insert("ts", int(-62167219200))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d\") }}", c)) == "0000-01-01"
+    // Unknown directives and a bare trailing % are errors, never
+    // copied through; fractional timestamps are not truncated.
+    c.insert("ts", int(0))
+    assert render("{{ ts | date(\"%Q\") }}", c) is .Err(_)
+    assert render("{{ ts | date(\"%Y %\") }}", c) is .Err(_)
+    assert render("{{ ts | date(\"%é\") }}", c) is .Err(_)
+    c.insert("ts", .Float(1.5))
+    assert render("{{ ts | date(\"%Y\") }}", c) is .Err(_)
+    c.insert("ts", .Float(1709164800.0))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d\") }}", c)) == "2024-02-29"
+}
+
+test "qc3 dateparse valid calendar forms" {
+    let c = ctx()
+    assert ok(render("{{ \"2024-02-29\" | dateparse }}", c)) == "1709164800"
+    assert ok(render("{{ \"2000-02-29\" | dateparse(\"%Y-%m-%d\") }}", c)) == "951782400"
+    assert ok(render("{{ \"29 February 2024\" | dateparse(\"%d %B %Y\") }}", c)) == "1709164800"
+    assert ok(render("{{ \"Thu, 29 Feb 2024\" | dateparse(\"%a, %d %b %Y\") }}", c)) == "1709164800"
+    assert ok(render("{{ \"2024-060\" | dateparse(\"%Y-%j\") }}", c)) == "1709164800"
+    assert ok(render("{{ \"2024-W09-4\" | dateparse(\"%G-W%V-%u\") }}", c)) == "1709164800"
+    assert ok(render("{{ \"2023 01 0\" | dateparse(\"%Y %U %w\") }}", c)) == "1672531200"
+    assert ok(render("{{ \"2024 09 4\" | dateparse(\"%Y %W %w\") }}", c)) == "1709164800"
+    assert ok(render("{{ \"02/29/24\" | dateparse(\"%D\") }}", c)) == "1709164800"
+    assert ok(render("{{ \"69-01-01\" | dateparse(\"%y-%m-%d\") }}", c)) == "-31536000"
+    assert ok(render("{{ \"68-01-01\" | dateparse(\"%y-%m-%d\") }}", c)) == "3092601600"
+    assert ok(render("{{ \"2024-02-29 12:00:00 +0700\" | dateparse(\"%Y-%m-%d %H:%M:%S %z\") }}", c)) == "1709182800"
+    assert ok(render("{{ \"2024-02-29T12:00:00+07:00\" | dateparse(\"%Y-%m-%dT%H:%M:%S%z\") }}", c)) == "1709182800"
+    assert ok(render("{{ \"2024-02-29 12:00:00 Z\" | dateparse(\"%Y-%m-%d %H:%M:%S %z\") }}", c)) == "1709208000"
+    assert ok(render("{{ \"2024-02-29 12:00:00 PM\" | dateparse(\"%Y-%m-%d %I:%M:%S %p\") }}", c)) == "1709208000"
+    assert ok(render("{{ \"1709164800\" | dateparse(\"%s\") }}", c)) == "1709164800"
+    assert ok(render("{{ \"0001-01-01\" | dateparse }}", c)) == "-62135596800"
+    // Round trip through format.
+    c.insert("ts", int(1709251198))
+    assert ok(render("{{ ts | date(\"%Y-%m-%d %H:%M:%S\") | dateparse(\"%Y-%m-%d %H:%M:%S\") }}", c)) == "1709251198"
+}
+
+test "qc3 dateparse rejects impossible and disagreeing fields" {
+    let c = ctx()
+    // Impossible calendar dates never roll over.
+    assert render("{{ \"2023-02-29\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"1900-02-29\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2024-04-31\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2024-13-01\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2024-00-10\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2024-01-00\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2023-366\" | dateparse(\"%Y-%j\") }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29 24:00:00\" | dateparse(\"%Y-%m-%d %H:%M:%S\") }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29 23:59:60\" | dateparse(\"%Y-%m-%d %H:%M:%S\") }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29 12:60\" | dateparse(\"%Y-%m-%d %H:%M\") }}", c) is .Err(_)
+    // Weekday / month-name / repeated fields must agree.
+    assert render("{{ \"Fri, 29 Feb 2024\" | dateparse(\"%a, %d %b %Y\") }}", c) is .Err(_)
+    assert render("{{ \"2024-03-29 Feb\" | dateparse(\"%Y-%m-%d %b\") }}", c) is .Err(_)
+    assert render("{{ \"2024 2025-01-01\" | dateparse(\"%Y %Y-%m-%d\") }}", c) is .Err(_)
+    assert render("{{ \"2024-W54-1\" | dateparse(\"%G-W%V-%u\") }}", c) is .Err(_)
+    assert render("{{ \"2023-W53-1\" | dateparse(\"%G-W%V-%u\") }}", c) is .Err(_)
+    // Ambiguity and sloppiness fail closed.
+    assert render("{{ \"2024-02-29 12:00\" | dateparse(\"%Y-%m-%d %I:%M\") }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29 PM\" | dateparse(\"%Y-%m-%d %p\") }}", c) is .Err(_)
+    assert render("{{ \"2024-2-9\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29junk\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \" 2024-02-29\" | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29 12:00:00 PST\" | dateparse(\"%Y-%m-%d %H:%M:%S %Z\") }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29 +15:00\" | dateparse(\"%Y-%m-%d %z\") }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29 +14:01\" | dateparse(\"%Y-%m-%d %z\") }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29\" | dateparse(\"%Q\") }}", c) is .Err(_)
+    assert render("{{ \"2024\" | dateparse(\"%Y\") }}", c) is .Err(_)
+    assert render("{{ 20240229 | dateparse }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29\" | dateparse(5) }}", c) is .Err(_)
+    assert render("{{ \"2024-02-29.5\" | dateparse(\"%Y-%m-%d.%f\") }}", c) is .Err(_)
 }
