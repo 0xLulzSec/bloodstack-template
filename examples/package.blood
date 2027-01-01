@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_template; not part of the library.
 Package {
     name: "bloodstack_template_example"
-    version: "0.4.0"
+    version: "0.4.1"
     entry: "bloodstack_template.main"
     caps: [.Stdio]
     deps: [

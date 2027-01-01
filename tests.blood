@@ -84,6 +84,17 @@ test "extends and block" {
     assert ok(e.render("page", c1())) == "<title>Ana</title>Hi"
 }
 
+test "block in title escapes data once" {
+    // Regression: an RCDATA (title) block slot re-encoded the
+    // already-escaped fragment, yielding "&amp;amp;".
+    let e = Engine.new()
+    e.add("base", "<title>{% block t %}D{% endblock %}</title>")
+    e.add("page", "{% extends \"base\" %}{% block t %}{{ name }}{% endblock %}")
+    let c = c1()
+    c.insert("name", text("A & B <x>"))
+    assert ok(e.render("page", c)) == "<title>A &amp; B &lt;x&gt;</title>"
+}
+
 test "set" {
     assert ok(render("{% set x = n %}{{ x }}", c1())) == "7"
 }

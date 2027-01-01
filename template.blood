@@ -8897,18 +8897,22 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                     // buffer first; the writer then floors the
                     // whole fragment for that slot (JSON literal
                     // in script, safe_url in href, escaped in
-                    // srcdoc/comment/RCDATA) instead of emitting
-                    // markup raw where data would be encoded.
+                    // srcdoc/comment) instead of emitting markup
+                    // raw where data would be encoded. RCDATA
+                    // (ctx 5) is the exception: the fragment's
+                    // data is already HTML-escaped exactly as a
+                    // direct output there would be, so flooring
+                    // it again double-escapes ("&amp;amp;").
                     let slot_buf = std.bytes.Bytes.with_capacity(256)
                     let r: Result<(), str> = match inc {
-                        .Some(tpl) => if slot_ctx == 0 {
+                        .Some(tpl) => if slot_ctx == 0 || slot_ctx == 5 {
                             render_compiled(e, ctx, mut stack, tpl, mut env, mut out)
                         } else {
                             render_compiled(e, ctx, mut stack, tpl, mut env, mut slot_buf)
                         },
                         .None => .Ok(()),
                     }
-                    if slot_ctx != 0 && !(r is .Err(_)) {
+                    if slot_ctx != 0 && slot_ctx != 5 && !(r is .Err(_)) {
                         write_contextual(mut out, .Text(slot_buf.to_str() ?? "".clone()), false, slot_ctx, 0)
                     }
                     env.depth = env.depth - 1
@@ -8956,13 +8960,17 @@ fn render_node(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, node:
                 let base = env.locals.len()
                 env.protected = Vec.new<str>()
                 env.supers.push(BlockFrame { name: name.clone(), default_body: body.clone(), next_index: frame_next, has_super: has_super })
+                // RCDATA (ctx 5, e.g. a title block) renders
+                // direct like text: the body's data is already
+                // HTML-escaped once, and re-encoding the whole
+                // fragment would double-escape it.
                 let slot_buf = std.bytes.Bytes.with_capacity(256)
-                let r = if slot_ctx == 0 {
+                let r = if slot_ctx == 0 || slot_ctx == 5 {
                     render_nodes(e, ctx, mut stack, content, mut env, mut out)
                 } else {
                     render_nodes(e, ctx, mut stack, content, mut env, mut slot_buf)
                 }
-                if slot_ctx != 0 && !(r is .Err(_)) {
+                if slot_ctx != 0 && slot_ctx != 5 && !(r is .Err(_)) {
                     write_contextual(mut out, .Text(slot_buf.to_str() ?? "".clone()), false, slot_ctx, 0)
                 }
                 env.supers.truncate(env.supers.len() - 1)
