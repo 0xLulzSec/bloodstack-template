@@ -5,6 +5,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.2] - 2027-01-02
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.29 to Blood 0.0.30; package patch version bumped for the 0.0.30 retest. blood-resource.json version aligned and Blood 0.0.30 added to testedVersions. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.4.1] - 2027-01-01
 
 ### Changed

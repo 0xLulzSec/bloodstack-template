@@ -4,7 +4,8 @@
         "notes": "Blood is pre-alpha; exact-version compatibility is not guaranteed before Blood 1.0.",
         "testedVersions": [
             "0.0.28",
-            "0.0.29"
+            "0.0.29",
+            "0.0.30"
         ]
     },
     "kind": "package",
@@ -54,5 +55,5 @@
         ],
         "summary": "No release tag exists yet, so there is no pinned install to copy; vendor the repository as a path dependency until the freeze version is decided, then render templates through the documented engine API."
     },
-    "version": "0.4.1"
+    "version": "0.4.2"
 }
